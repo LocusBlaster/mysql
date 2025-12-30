@@ -21,6 +21,7 @@ type mysqlStmt struct {
 	id         uint32
 	paramCount int
 	columns    []mysqlField
+	queryStr   string
 }
 
 func (stmt *mysqlStmt) Close() error {
