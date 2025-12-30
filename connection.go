@@ -48,6 +48,9 @@ type mysqlConn struct {
 	finished chan<- struct{}
 	canceled atomicError // set non-nil if conn is canceled
 	closed   atomic.Bool // set when conn is closed, before closech is closed
+
+	// for query tracing
+	connectionID atomic.Uint64 // cached MySQL connection ID
 }
 
 // Helper function to call per-connection logger.
@@ -63,6 +66,14 @@ func (mc *mysqlConn) log(v ...any) {
 	}
 
 	mc.cfg.Logger.Print(v...)
+}
+
+// Helper function to get tracer, returning NoopTracer if nil.
+func (mc *mysqlConn) tracer() QueryTracer {
+	if mc.cfg.tracer == nil {
+		return NoopTracer{}
+	}
+	return mc.cfg.tracer
 }
 
 func (mc *mysqlConn) readWithTimeout(b []byte) (int, error) {
@@ -217,7 +228,8 @@ func (mc *mysqlConn) Prepare(query string) (driver.Stmt, error) {
 	}
 
 	stmt := &mysqlStmt{
-		mc: mc,
+		mc:       mc,
+		queryStr: query,
 	}
 
 	// Read Result
@@ -483,6 +495,26 @@ func (mc *mysqlConn) getSystemVar(name string) ([]byte, error) {
 	return nil, err
 }
 
+// getConnectionID retrieves and caches the MySQL connection ID.
+func (mc *mysqlConn) getConnectionID() uint64 {
+	if id := mc.connectionID.Load(); id != 0 {
+		return id
+	}
+
+	idBytes, err := mc.getSystemVar("pseudo_thread_id")
+	if err != nil {
+		return 0
+	}
+
+	id, err := strconv.ParseUint(string(idBytes), 10, 64)
+	if err != nil {
+		return 0
+	}
+
+	mc.connectionID.Store(id)
+	return id
+}
+
 // cancel is called when the query has canceled.
 func (mc *mysqlConn) cancel(err error) {
 	mc.canceled.Set(err)
@@ -555,12 +587,33 @@ func (mc *mysqlConn) QueryContext(ctx context.Context, query string, args []driv
 		return nil, err
 	}
 
+	startTime := time.Now()
+	anyArgs := make([]any, len(args))
+	for i, nv := range args {
+		anyArgs[i] = nv.Value
+	}
+
+	ctx = mc.tracer().TraceQueryStart(ctx, QueryInfo{
+		Query:        query,
+		Args:         anyArgs,
+		Database:     mc.cfg.DBName,
+		IsPrepared:   false,
+		ConnectionID: mc.getConnectionID(),
+		StartTime:    startTime,
+	})
+
 	rows, err := mc.query(query, dargs)
 	if err != nil {
+		mc.tracer().TraceQueryEnd(ctx, QueryResult{
+			Duration: time.Since(startTime),
+			Error:    err,
+		})
 		mc.finish()
 		return nil, err
 	}
 	rows.finish = mc.finish
+	rows.traceCtx = ctx
+	rows.traceStart = startTime
 	return rows, err
 }
 
@@ -575,7 +628,38 @@ func (mc *mysqlConn) ExecContext(ctx context.Context, query string, args []drive
 	}
 	defer mc.finish()
 
-	return mc.Exec(query, dargs)
+	startTime := time.Now()
+	anyArgs := make([]any, len(args))
+	for i, nv := range args {
+		anyArgs[i] = nv.Value
+	}
+
+	ctx = mc.tracer().TraceQueryStart(ctx, QueryInfo{
+		Query:        query,
+		Args:         anyArgs,
+		Database:     mc.cfg.DBName,
+		IsPrepared:   false,
+		ConnectionID: mc.getConnectionID(),
+		StartTime:    startTime,
+	})
+
+	result, err := mc.Exec(query, dargs)
+
+	qr := QueryResult{
+		Duration: time.Since(startTime),
+		Error:    err,
+	}
+	if err == nil && result != nil {
+		if ra, raErr := result.RowsAffected(); raErr == nil {
+			qr.RowsAffected = ra
+		}
+		if li, liErr := result.LastInsertId(); liErr == nil {
+			qr.LastInsertID = li
+		}
+	}
+	mc.tracer().TraceQueryEnd(ctx, qr)
+
+	return result, err
 }
 
 func (mc *mysqlConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
@@ -608,12 +692,33 @@ func (stmt *mysqlStmt) QueryContext(ctx context.Context, args []driver.NamedValu
 		return nil, err
 	}
 
+	startTime := time.Now()
+	anyArgs := make([]any, len(args))
+	for i, nv := range args {
+		anyArgs[i] = nv.Value
+	}
+
+	ctx = stmt.mc.tracer().TraceQueryStart(ctx, QueryInfo{
+		Query:        stmt.queryStr,
+		Args:         anyArgs,
+		Database:     stmt.mc.cfg.DBName,
+		IsPrepared:   true,
+		ConnectionID: stmt.mc.getConnectionID(),
+		StartTime:    startTime,
+	})
+
 	rows, err := stmt.query(dargs)
 	if err != nil {
+		stmt.mc.tracer().TraceQueryEnd(ctx, QueryResult{
+			Duration: time.Since(startTime),
+			Error:    err,
+		})
 		stmt.mc.finish()
 		return nil, err
 	}
 	rows.finish = stmt.mc.finish
+	rows.traceCtx = ctx
+	rows.traceStart = startTime
 	return rows, err
 }
 
@@ -628,7 +733,38 @@ func (stmt *mysqlStmt) ExecContext(ctx context.Context, args []driver.NamedValue
 	}
 	defer stmt.mc.finish()
 
-	return stmt.Exec(dargs)
+	startTime := time.Now()
+	anyArgs := make([]any, len(args))
+	for i, nv := range args {
+		anyArgs[i] = nv.Value
+	}
+
+	ctx = stmt.mc.tracer().TraceQueryStart(ctx, QueryInfo{
+		Query:        stmt.queryStr,
+		Args:         anyArgs,
+		Database:     stmt.mc.cfg.DBName,
+		IsPrepared:   true,
+		ConnectionID: stmt.mc.getConnectionID(),
+		StartTime:    startTime,
+	})
+
+	result, err := stmt.Exec(dargs)
+
+	qr := QueryResult{
+		Duration: time.Since(startTime),
+		Error:    err,
+	}
+	if err == nil && result != nil {
+		if ra, raErr := result.RowsAffected(); raErr == nil {
+			qr.RowsAffected = ra
+		}
+		if li, liErr := result.LastInsertId(); liErr == nil {
+			qr.LastInsertID = li
+		}
+	}
+	stmt.mc.tracer().TraceQueryEnd(ctx, qr)
+
+	return result, err
 }
 
 func (mc *mysqlConn) watchCancel(ctx context.Context) error {

@@ -9,10 +9,12 @@
 package mysql
 
 import (
+	"context"
 	"database/sql/driver"
 	"io"
 	"math"
 	"reflect"
+	"time"
 )
 
 type resultSet struct {
@@ -22,9 +24,11 @@ type resultSet struct {
 }
 
 type mysqlRows struct {
-	mc     *mysqlConn
-	rs     resultSet
-	finish func()
+	mc         *mysqlConn
+	rs         resultSet
+	finish     func()
+	traceCtx   context.Context
+	traceStart time.Time
 }
 
 type binaryRows struct {
@@ -64,7 +68,7 @@ func (rows *mysqlRows) ColumnTypeDatabaseTypeName(i int) string {
 }
 
 // func (rows *mysqlRows) ColumnTypeLength(i int) (length int64, ok bool) {
-// 	return int64(rows.rs.columns[i].length), true
+//     return int64(rows.rs.columns[i].length), true
 // }
 
 func (rows *mysqlRows) ColumnTypeNullable(i int) (nullable, ok bool) {
@@ -120,6 +124,22 @@ func (rows *mysqlRows) Close() (err error) {
 		if err = handleOk.discardResults(); err != nil {
 			return err
 		}
+	}
+
+	if !rows.traceStart.IsZero() && rows.traceCtx != nil {
+		var rowsAffected, lastInsertID int64
+		if len(mc.result.affectedRows) > 0 {
+			rowsAffected = mc.result.affectedRows[len(mc.result.affectedRows)-1]
+		}
+		if len(mc.result.insertIds) > 0 {
+			lastInsertID = mc.result.insertIds[len(mc.result.insertIds)-1]
+		}
+		mc.tracer().TraceQueryEnd(rows.traceCtx, QueryResult{
+			Duration:     time.Since(rows.traceStart),
+			Error:        err,
+			RowsAffected: rowsAffected,
+			LastInsertID: lastInsertID,
+		})
 	}
 
 	rows.mc = nil

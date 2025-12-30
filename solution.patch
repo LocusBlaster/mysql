@@ -1,0 +1,3626 @@
+diff --git a/connection.go b/connection.go
+index 5648e47..ff49397 100644
+--- a/connection.go
++++ b/connection.go
+@@ -9,166 +9,177 @@
+ package mysql
+ 
+ import (
+-	"context"
+-	"database/sql"
+-	"database/sql/driver"
+-	"encoding/json"
+-	"fmt"
+-	"io"
+-	"net"
+-	"runtime"
+-	"strconv"
+-	"strings"
+-	"sync/atomic"
+-	"time"
++    "context"
++    "database/sql"
++    "database/sql/driver"
++    "encoding/json"
++    "fmt"
++    "io"
++    "net"
++    "runtime"
++    "strconv"
++    "strings"
++    "sync/atomic"
++    "time"
+ )
+ 
+ type mysqlConn struct {
+-	buf              buffer
+-	netConn          net.Conn
+-	rawConn          net.Conn    // underlying connection when netConn is TLS connection.
+-	result           mysqlResult // managed by clearResult() and handleOkPacket().
+-	compIO           *compIO
+-	cfg              *Config
+-	connector        *connector
+-	maxAllowedPacket int
+-	maxWriteSize     int
+-	capabilities     capabilityFlag
+-	extCapabilities  extendedCapabilityFlag
+-	status           statusFlag
+-	sequence         uint8
+-	compressSequence uint8
+-	parseTime        bool
+-	compress         bool
+-
+-	// for context support (Go 1.8+)
+-	watching bool
+-	watcher  chan<- context.Context
+-	closech  chan struct{}
+-	finished chan<- struct{}
+-	canceled atomicError // set non-nil if conn is canceled
+-	closed   atomic.Bool // set when conn is closed, before closech is closed
++    buf              buffer
++    netConn          net.Conn
++    rawConn          net.Conn    // underlying connection when netConn is TLS connection.
++    result           mysqlResult // managed by clearResult() and handleOkPacket().
++    compIO           *compIO
++    cfg              *Config
++    connector        *connector
++    maxAllowedPacket int
++    maxWriteSize     int
++    capabilities     capabilityFlag
++    extCapabilities  extendedCapabilityFlag
++    status           statusFlag
++    sequence         uint8
++    compressSequence uint8
++    parseTime        bool
++    compress         bool
++
++    // for context support (Go 1.8+)
++    watching bool
++    watcher  chan<- context.Context
++    closech  chan struct{}
++    finished chan<- struct{}
++    canceled atomicError // set non-nil if conn is canceled
++    closed   atomic.Bool // set when conn is closed, before closech is closed
++
++    // for query tracing
++    connectionID atomic.Uint64 // cached MySQL connection ID
+ }
+ 
+ // Helper function to call per-connection logger.
+ func (mc *mysqlConn) log(v ...any) {
+-	_, filename, lineno, ok := runtime.Caller(1)
+-	if ok {
+-		pos := strings.LastIndexByte(filename, '/')
+-		if pos != -1 {
+-			filename = filename[pos+1:]
+-		}
+-		prefix := fmt.Sprintf("%s:%d ", filename, lineno)
+-		v = append([]any{prefix}, v...)
+-	}
++    _, filename, lineno, ok := runtime.Caller(1)
++    if ok {
++        pos := strings.LastIndexByte(filename, '/')
++        if pos != -1 {
++            filename = filename[pos+1:]
++        }
++        prefix := fmt.Sprintf("%s:%d ", filename, lineno)
++        v = append([]any{prefix}, v...)
++    }
+ 
+-	mc.cfg.Logger.Print(v...)
++    mc.cfg.Logger.Print(v...)
++}
++
++// Helper function to get tracer, returning NoopTracer if nil.
++func (mc *mysqlConn) tracer() QueryTracer {
++    if mc.cfg.tracer == nil {
++        return NoopTracer{}
++    }
++    return mc.cfg.tracer
+ }
+ 
+ func (mc *mysqlConn) readWithTimeout(b []byte) (int, error) {
+-	to := mc.cfg.ReadTimeout
+-	if to > 0 {
+-		if err := mc.netConn.SetReadDeadline(time.Now().Add(to)); err != nil {
+-			return 0, err
+-		}
+-	}
+-	return mc.netConn.Read(b)
++    to := mc.cfg.ReadTimeout
++    if to > 0 {
++        if err := mc.netConn.SetReadDeadline(time.Now().Add(to)); err != nil {
++            return 0, err
++        }
++    }
++    return mc.netConn.Read(b)
+ }
+ 
+ func (mc *mysqlConn) writeWithTimeout(b []byte) (int, error) {
+-	to := mc.cfg.WriteTimeout
+-	if to > 0 {
+-		if err := mc.netConn.SetWriteDeadline(time.Now().Add(to)); err != nil {
+-			return 0, err
+-		}
+-	}
+-	return mc.netConn.Write(b)
++    to := mc.cfg.WriteTimeout
++    if to > 0 {
++        if err := mc.netConn.SetWriteDeadline(time.Now().Add(to)); err != nil {
++            return 0, err
++        }
++    }
++    return mc.netConn.Write(b)
+ }
+ 
+ func (mc *mysqlConn) resetSequence() {
+-	mc.sequence = 0
+-	mc.compressSequence = 0
++    mc.sequence = 0
++    mc.compressSequence = 0
+ }
+ 
+ // syncSequence must be called when finished writing some packet and before start reading.
+ func (mc *mysqlConn) syncSequence() {
+-	// Syncs compressionSequence to sequence.
+-	// This is not documented but done in `net_flush()` in MySQL and MariaDB.
+-	// https://github.com/mariadb-corporation/mariadb-connector-c/blob/8228164f850b12353da24df1b93a1e53cc5e85e9/libmariadb/ma_net.c#L170-L171
+-	// https://github.com/mysql/mysql-server/blob/824e2b4064053f7daf17d7f3f84b7a3ed92e5fb4/sql-common/net_serv.cc#L293
+-	if mc.compress {
+-		mc.sequence = mc.compressSequence
+-		mc.compIO.reset()
+-	}
++    // Syncs compressionSequence to sequence.
++    // This is not documented but done in `net_flush()` in MySQL and MariaDB.
++    // https://github.com/mariadb-corporation/mariadb-connector-c/blob/8228164f850b12353da24df1b93a1e53cc5e85e9/libmariadb/ma_net.c#L170-L171
++    // https://github.com/mysql/mysql-server/blob/824e2b4064053f7daf17d7f3f84b7a3ed92e5fb4/sql-common/net_serv.cc#L293
++    if mc.compress {
++        mc.sequence = mc.compressSequence
++        mc.compIO.reset()
++    }
+ }
+ 
+ // Handles parameters set in DSN after the connection is established
+ func (mc *mysqlConn) handleParams() (err error) {
+-	var cmdSet strings.Builder
++    var cmdSet strings.Builder
+ 
+-	for param, val := range mc.cfg.Params {
+-		if cmdSet.Len() == 0 {
+-			// Heuristic: 29 chars for each other key=value to reduce reallocations
+-			cmdSet.Grow(4 + len(param) + 3 + len(val) + 30*(len(mc.cfg.Params)-1))
+-			cmdSet.WriteString("SET ")
+-		} else {
+-			cmdSet.WriteString(", ")
+-		}
+-		cmdSet.WriteString(param)
+-		cmdSet.WriteString(" = ")
+-		cmdSet.WriteString(val)
+-	}
++    for param, val := range mc.cfg.Params {
++        if cmdSet.Len() == 0 {
++            // Heuristic: 29 chars for each other key=value to reduce reallocations
++            cmdSet.Grow(4 + len(param) + 3 + len(val) + 30*(len(mc.cfg.Params)-1))
++            cmdSet.WriteString("SET ")
++        } else {
++            cmdSet.WriteString(", ")
++        }
++        cmdSet.WriteString(param)
++        cmdSet.WriteString(" = ")
++        cmdSet.WriteString(val)
++    }
+ 
+-	if cmdSet.Len() > 0 {
+-		err = mc.exec(cmdSet.String())
+-	}
++    if cmdSet.Len() > 0 {
++        err = mc.exec(cmdSet.String())
++    }
+ 
+-	return
++    return
+ }
+ 
+ // markBadConn replaces errBadConnNoWrite with driver.ErrBadConn.
+ // This function is used to return driver.ErrBadConn only when safe to retry.
+ func (mc *mysqlConn) markBadConn(err error) error {
+-	if err == errBadConnNoWrite {
+-		return driver.ErrBadConn
+-	}
+-	return err
++    if err == errBadConnNoWrite {
++        return driver.ErrBadConn
++    }
++    return err
+ }
+ 
+ func (mc *mysqlConn) Begin() (driver.Tx, error) {
+-	return mc.begin(false)
++    return mc.begin(false)
+ }
+ 
+ func (mc *mysqlConn) begin(readOnly bool) (driver.Tx, error) {
+-	if mc.closed.Load() {
+-		return nil, driver.ErrBadConn
+-	}
+-	var q string
+-	if readOnly {
+-		q = "START TRANSACTION READ ONLY"
+-	} else {
+-		q = "START TRANSACTION"
+-	}
+-	err := mc.exec(q)
+-	if err == nil {
+-		return &mysqlTx{mc}, err
+-	}
+-	return nil, mc.markBadConn(err)
++    if mc.closed.Load() {
++        return nil, driver.ErrBadConn
++    }
++    var q string
++    if readOnly {
++        q = "START TRANSACTION READ ONLY"
++    } else {
++        q = "START TRANSACTION"
++    }
++    err := mc.exec(q)
++    if err == nil {
++        return &mysqlTx{mc}, err
++    }
++    return nil, mc.markBadConn(err)
+ }
+ 
+ func (mc *mysqlConn) Close() (err error) {
+-	// Makes Close idempotent
+-	if !mc.closed.Load() {
+-		err = mc.writeCommandPacket(comQuit)
+-	}
+-	mc.close()
+-	return
++    // Makes Close idempotent
++    if !mc.closed.Load() {
++        err = mc.writeCommandPacket(comQuit)
++    }
++    mc.close()
++    return
+ }
+ 
+ // close closes the network connection and clear results without sending COM_QUIT.
+ func (mc *mysqlConn) close() {
+-	mc.cleanup()
+-	mc.clearResult()
++    mc.cleanup()
++    mc.clearResult()
+ }
+ 
+ // Closes the network connection and unsets internal variables. Do not call this
+@@ -176,554 +187,679 @@ func (mc *mysqlConn) close() {
+ // is called before auth or on auth failure because MySQL will have already
+ // closed the network connection.
+ func (mc *mysqlConn) cleanup() {
+-	if mc.closed.Swap(true) {
+-		return
+-	}
+-
+-	// Makes cleanup idempotent
+-	close(mc.closech)
+-	conn := mc.rawConn
+-	if conn == nil {
+-		return
+-	}
+-	if err := conn.Close(); err != nil {
+-		mc.log("closing connection:", err)
+-	}
+-	// This function can be called from multiple goroutines.
+-	// So we can not mc.clearResult() here.
+-	// Caller should do it if they are in safe goroutine.
++    if mc.closed.Swap(true) {
++        return
++    }
++
++    // Makes cleanup idempotent
++    close(mc.closech)
++    conn := mc.rawConn
++    if conn == nil {
++        return
++    }
++    if err := conn.Close(); err != nil {
++        mc.log("closing connection:", err)
++    }
++    // This function can be called from multiple goroutines.
++    // So we can not mc.clearResult() here.
++    // Caller should do it if they are in safe goroutine.
+ }
+ 
+ func (mc *mysqlConn) error() error {
+-	if mc.closed.Load() {
+-		if err := mc.canceled.Value(); err != nil {
+-			return err
+-		}
+-		return ErrInvalidConn
+-	}
+-	return nil
++    if mc.closed.Load() {
++        if err := mc.canceled.Value(); err != nil {
++            return err
++        }
++        return ErrInvalidConn
++    }
++    return nil
+ }
+ 
+ func (mc *mysqlConn) Prepare(query string) (driver.Stmt, error) {
+-	if mc.closed.Load() {
+-		return nil, driver.ErrBadConn
+-	}
+-	// Send command
+-	err := mc.writeCommandPacketStr(comStmtPrepare, query)
+-	if err != nil {
+-		// STMT_PREPARE is safe to retry.  So we can return ErrBadConn here.
+-		mc.log(err)
+-		return nil, driver.ErrBadConn
+-	}
+-
+-	stmt := &mysqlStmt{
+-		mc: mc,
+-	}
+-
+-	// Read Result
+-	columnCount, err := stmt.readPrepareResultPacket()
+-	if err == nil {
+-		if stmt.paramCount > 0 {
+-			if err = mc.skipColumns(stmt.paramCount); err != nil {
+-				return nil, err
+-			}
+-		}
+-
+-		if columnCount > 0 {
+-			if mc.extCapabilities&clientCacheMetadata != 0 {
+-				if stmt.columns, err = mc.readColumns(int(columnCount), nil); err != nil {
+-					return nil, err
+-				}
+-			} else {
+-				if err = mc.skipColumns(int(columnCount)); err != nil {
+-					return nil, err
+-				}
+-			}
+-		}
+-	}
+-
+-	return stmt, err
++    if mc.closed.Load() {
++        return nil, driver.ErrBadConn
++    }
++    // Send command
++    err := mc.writeCommandPacketStr(comStmtPrepare, query)
++    if err != nil {
++        // STMT_PREPARE is safe to retry.  So we can return ErrBadConn here.
++        mc.log(err)
++        return nil, driver.ErrBadConn
++    }
++
++    stmt := &mysqlStmt{
++        mc:       mc,
++        queryStr: query,
++    }
++
++    // Read Result
++    columnCount, err := stmt.readPrepareResultPacket()
++    if err == nil {
++        if stmt.paramCount > 0 {
++            if err = mc.skipColumns(stmt.paramCount); err != nil {
++                return nil, err
++            }
++        }
++
++        if columnCount > 0 {
++            if mc.extCapabilities&clientCacheMetadata != 0 {
++                if stmt.columns, err = mc.readColumns(int(columnCount), nil); err != nil {
++                    return nil, err
++                }
++            } else {
++                if err = mc.skipColumns(int(columnCount)); err != nil {
++                    return nil, err
++                }
++            }
++        }
++    }
++
++    return stmt, err
+ }
+ 
+ func (mc *mysqlConn) interpolateParams(query string, args []driver.Value) (string, error) {
+-	// Number of ? should be same to len(args)
+-	if strings.Count(query, "?") != len(args) {
+-		return "", driver.ErrSkip
+-	}
+-
+-	buf, err := mc.buf.takeCompleteBuffer()
+-	if err != nil {
+-		// can not take the buffer. Something must be wrong with the connection
+-		mc.cleanup()
+-		// interpolateParams would be called before sending any query.
+-		// So its safe to retry.
+-		return "", driver.ErrBadConn
+-	}
+-	buf = buf[:0]
+-	argPos := 0
+-
+-	for i := 0; i < len(query); i++ {
+-		q := strings.IndexByte(query[i:], '?')
+-		if q == -1 {
+-			buf = append(buf, query[i:]...)
+-			break
+-		}
+-		buf = append(buf, query[i:i+q]...)
+-		i += q
+-
+-		arg := args[argPos]
+-		argPos++
+-
+-		if arg == nil {
+-			buf = append(buf, "NULL"...)
+-			continue
+-		}
+-
+-		switch v := arg.(type) {
+-		case int64:
+-			buf = strconv.AppendInt(buf, v, 10)
+-		case uint64:
+-			// Handle uint64 explicitly because our custom ConvertValue emits unsigned values
+-			buf = strconv.AppendUint(buf, v, 10)
+-		case float64:
+-			buf = strconv.AppendFloat(buf, v, 'g', -1, 64)
+-		case bool:
+-			if v {
+-				buf = append(buf, '1')
+-			} else {
+-				buf = append(buf, '0')
+-			}
+-		case time.Time:
+-			if v.IsZero() {
+-				buf = append(buf, "'0000-00-00'"...)
+-			} else {
+-				buf = append(buf, '\'')
+-				buf, err = appendDateTime(buf, v.In(mc.cfg.Loc), mc.cfg.timeTruncate)
+-				if err != nil {
+-					return "", err
+-				}
+-				buf = append(buf, '\'')
+-			}
+-		case json.RawMessage:
+-			buf = append(buf, '\'')
+-			if mc.status&statusNoBackslashEscapes == 0 {
+-				buf = escapeBytesBackslash(buf, v)
+-			} else {
+-				buf = escapeBytesQuotes(buf, v)
+-			}
+-			buf = append(buf, '\'')
+-		case []byte:
+-			if v == nil {
+-				buf = append(buf, "NULL"...)
+-			} else {
+-				buf = append(buf, "_binary'"...)
+-				if mc.status&statusNoBackslashEscapes == 0 {
+-					buf = escapeBytesBackslash(buf, v)
+-				} else {
+-					buf = escapeBytesQuotes(buf, v)
+-				}
+-				buf = append(buf, '\'')
+-			}
+-		case string:
+-			buf = append(buf, '\'')
+-			if mc.status&statusNoBackslashEscapes == 0 {
+-				buf = escapeStringBackslash(buf, v)
+-			} else {
+-				buf = escapeStringQuotes(buf, v)
+-			}
+-			buf = append(buf, '\'')
+-		default:
+-			return "", driver.ErrSkip
+-		}
+-
+-		if len(buf)+4 > mc.maxAllowedPacket {
+-			return "", driver.ErrSkip
+-		}
+-	}
+-	if argPos != len(args) {
+-		return "", driver.ErrSkip
+-	}
+-	return string(buf), nil
++    // Number of ? should be same to len(args)
++    if strings.Count(query, "?") != len(args) {
++        return "", driver.ErrSkip
++    }
++
++    buf, err := mc.buf.takeCompleteBuffer()
++    if err != nil {
++        // can not take the buffer. Something must be wrong with the connection
++        mc.cleanup()
++        // interpolateParams would be called before sending any query.
++        // So its safe to retry.
++        return "", driver.ErrBadConn
++    }
++    buf = buf[:0]
++    argPos := 0
++
++    for i := 0; i < len(query); i++ {
++        q := strings.IndexByte(query[i:], '?')
++        if q == -1 {
++            buf = append(buf, query[i:]...)
++            break
++        }
++        buf = append(buf, query[i:i+q]...)
++        i += q
++
++        arg := args[argPos]
++        argPos++
++
++        if arg == nil {
++            buf = append(buf, "NULL"...)
++            continue
++        }
++
++        switch v := arg.(type) {
++        case int64:
++            buf = strconv.AppendInt(buf, v, 10)
++        case uint64:
++            // Handle uint64 explicitly because our custom ConvertValue emits unsigned values
++            buf = strconv.AppendUint(buf, v, 10)
++        case float64:
++            buf = strconv.AppendFloat(buf, v, 'g', -1, 64)
++        case bool:
++            if v {
++                buf = append(buf, '1')
++            } else {
++                buf = append(buf, '0')
++            }
++        case time.Time:
++            if v.IsZero() {
++                buf = append(buf, "'0000-00-00'"...)
++            } else {
++                buf = append(buf, '\'')
++                buf, err = appendDateTime(buf, v.In(mc.cfg.Loc), mc.cfg.timeTruncate)
++                if err != nil {
++                    return "", err
++                }
++                buf = append(buf, '\'')
++            }
++        case json.RawMessage:
++            buf = append(buf, '\'')
++            if mc.status&statusNoBackslashEscapes == 0 {
++                buf = escapeBytesBackslash(buf, v)
++            } else {
++                buf = escapeBytesQuotes(buf, v)
++            }
++            buf = append(buf, '\'')
++        case []byte:
++            if v == nil {
++                buf = append(buf, "NULL"...)
++            } else {
++                buf = append(buf, "_binary'"...)
++                if mc.status&statusNoBackslashEscapes == 0 {
++                    buf = escapeBytesBackslash(buf, v)
++                } else {
++                    buf = escapeBytesQuotes(buf, v)
++                }
++                buf = append(buf, '\'')
++            }
++        case string:
++            buf = append(buf, '\'')
++            if mc.status&statusNoBackslashEscapes == 0 {
++                buf = escapeStringBackslash(buf, v)
++            } else {
++                buf = escapeStringQuotes(buf, v)
++            }
++            buf = append(buf, '\'')
++        default:
++            return "", driver.ErrSkip
++        }
++
++        if len(buf)+4 > mc.maxAllowedPacket {
++            return "", driver.ErrSkip
++        }
++    }
++    if argPos != len(args) {
++        return "", driver.ErrSkip
++    }
++    return string(buf), nil
+ }
+ 
+ func (mc *mysqlConn) Exec(query string, args []driver.Value) (driver.Result, error) {
+-	if mc.closed.Load() {
+-		return nil, driver.ErrBadConn
+-	}
+-	if len(args) != 0 {
+-		if !mc.cfg.InterpolateParams {
+-			return nil, driver.ErrSkip
+-		}
+-		// try to interpolate the parameters to save extra roundtrips for preparing and closing a statement
+-		prepared, err := mc.interpolateParams(query, args)
+-		if err != nil {
+-			return nil, err
+-		}
+-		query = prepared
+-	}
+-
+-	err := mc.exec(query)
+-	if err == nil {
+-		copied := mc.result
+-		return &copied, err
+-	}
+-	return nil, mc.markBadConn(err)
++    if mc.closed.Load() {
++        return nil, driver.ErrBadConn
++    }
++    if len(args) != 0 {
++        if !mc.cfg.InterpolateParams {
++            return nil, driver.ErrSkip
++        }
++        // try to interpolate the parameters to save extra roundtrips for preparing and closing a statement
++        prepared, err := mc.interpolateParams(query, args)
++        if err != nil {
++            return nil, err
++        }
++        query = prepared
++    }
++
++    err := mc.exec(query)
++    if err == nil {
++        copied := mc.result
++        return &copied, err
++    }
++    return nil, mc.markBadConn(err)
+ }
+ 
+ // Internal function to execute commands
+ func (mc *mysqlConn) exec(query string) error {
+-	handleOk := mc.clearResult()
+-	// Send command
+-	if err := mc.writeCommandPacketStr(comQuery, query); err != nil {
+-		return mc.markBadConn(err)
+-	}
++    handleOk := mc.clearResult()
++    // Send command
++    if err := mc.writeCommandPacketStr(comQuery, query); err != nil {
++        return mc.markBadConn(err)
++    }
+ 
+-	// Read Result
+-	resLen, _, err := handleOk.readResultSetHeaderPacket()
+-	if err != nil {
+-		return err
+-	}
++    // Read Result
++    resLen, _, err := handleOk.readResultSetHeaderPacket()
++    if err != nil {
++        return err
++    }
+ 
+-	if resLen > 0 {
+-		// columns
+-		if err := mc.skipColumns(resLen); err != nil {
+-			return err
+-		}
++    if resLen > 0 {
++        // columns
++        if err := mc.skipColumns(resLen); err != nil {
++            return err
++        }
+ 
+-		// rows
+-		if err := mc.skipRows(); err != nil {
+-			return err
+-		}
+-	}
++        // rows
++        if err := mc.skipRows(); err != nil {
++            return err
++        }
++    }
+ 
+-	return handleOk.discardResults()
++    return handleOk.discardResults()
+ }
+ 
+ func (mc *mysqlConn) Query(query string, args []driver.Value) (driver.Rows, error) {
+-	return mc.query(query, args)
++    return mc.query(query, args)
+ }
+ 
+ func (mc *mysqlConn) query(query string, args []driver.Value) (*textRows, error) {
+-	handleOk := mc.clearResult()
+-
+-	if mc.closed.Load() {
+-		return nil, driver.ErrBadConn
+-	}
+-	if len(args) != 0 {
+-		if !mc.cfg.InterpolateParams {
+-			return nil, driver.ErrSkip
+-		}
+-		// try client-side prepare to reduce roundtrip
+-		prepared, err := mc.interpolateParams(query, args)
+-		if err != nil {
+-			return nil, err
+-		}
+-		query = prepared
+-	}
+-	// Send command
+-	err := mc.writeCommandPacketStr(comQuery, query)
+-	if err != nil {
+-		return nil, mc.markBadConn(err)
+-	}
+-
+-	// Read Result
+-	var resLen int
+-	resLen, _, err = handleOk.readResultSetHeaderPacket()
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	rows := new(textRows)
+-	rows.mc = mc
+-
+-	if resLen == 0 {
+-		rows.rs.done = true
+-
+-		switch err := rows.NextResultSet(); err {
+-		case nil, io.EOF:
+-			return rows, nil
+-		default:
+-			return nil, err
+-		}
+-	}
+-
+-	// Columns
+-	rows.rs.columns, err = mc.readColumns(resLen, nil)
+-	return rows, err
++    handleOk := mc.clearResult()
++
++    if mc.closed.Load() {
++        return nil, driver.ErrBadConn
++    }
++    if len(args) != 0 {
++        if !mc.cfg.InterpolateParams {
++            return nil, driver.ErrSkip
++        }
++        // try client-side prepare to reduce roundtrip
++        prepared, err := mc.interpolateParams(query, args)
++        if err != nil {
++            return nil, err
++        }
++        query = prepared
++    }
++    // Send command
++    err := mc.writeCommandPacketStr(comQuery, query)
++    if err != nil {
++        return nil, mc.markBadConn(err)
++    }
++
++    // Read Result
++    var resLen int
++    resLen, _, err = handleOk.readResultSetHeaderPacket()
++    if err != nil {
++        return nil, err
++    }
++
++    rows := new(textRows)
++    rows.mc = mc
++
++    if resLen == 0 {
++        rows.rs.done = true
++
++        switch err := rows.NextResultSet(); err {
++        case nil, io.EOF:
++            return rows, nil
++        default:
++            return nil, err
++        }
++    }
++
++    // Columns
++    rows.rs.columns, err = mc.readColumns(resLen, nil)
++    return rows, err
+ }
+ 
+ // Gets the value of the given MySQL System Variable
+ // The returned byte slice is only valid until the next read
+ func (mc *mysqlConn) getSystemVar(name string) ([]byte, error) {
+-	// Send command
+-	handleOk := mc.clearResult()
+-	if err := mc.writeCommandPacketStr(comQuery, "SELECT @@"+name); err != nil {
+-		return nil, err
+-	}
+-
+-	// Read Result
+-	resLen, _, err := handleOk.readResultSetHeaderPacket()
+-	if err == nil {
+-		rows := new(textRows)
+-		rows.mc = mc
+-		rows.rs.columns = []mysqlField{{fieldType: fieldTypeVarChar}}
+-
+-		if resLen > 0 {
+-			// Columns
+-			if err := mc.skipColumns(resLen); err != nil {
+-				return nil, err
+-			}
+-		}
+-
+-		dest := make([]driver.Value, resLen)
+-		if err = rows.readRow(dest); err == nil {
+-			return dest[0].([]byte), mc.skipRows()
+-		}
+-	}
+-	return nil, err
++    // Send command
++    handleOk := mc.clearResult()
++    if err := mc.writeCommandPacketStr(comQuery, "SELECT @@"+name); err != nil {
++        return nil, err
++    }
++
++    // Read Result
++    resLen, _, err := handleOk.readResultSetHeaderPacket()
++    if err == nil {
++        rows := new(textRows)
++        rows.mc = mc
++        rows.rs.columns = []mysqlField{{fieldType: fieldTypeVarChar}}
++
++        if resLen > 0 {
++            // Columns
++            if err := mc.skipColumns(resLen); err != nil {
++                return nil, err
++            }
++        }
++
++        dest := make([]driver.Value, resLen)
++        if err = rows.readRow(dest); err == nil {
++            return dest[0].([]byte), mc.skipRows()
++        }
++    }
++    return nil, err
++}
++
++// getConnectionID retrieves and caches the MySQL connection ID.
++func (mc *mysqlConn) getConnectionID() uint64 {
++    if id := mc.connectionID.Load(); id != 0 {
++        return id
++    }
++    
++    idBytes, err := mc.getSystemVar("pseudo_thread_id")
++    if err != nil {
++        return 0
++    }
++    
++    id, err := strconv.ParseUint(string(idBytes), 10, 64)
++    if err != nil {
++        return 0
++    }
++    
++    mc.connectionID.Store(id)
++    return id
+ }
+ 
+ // cancel is called when the query has canceled.
+ func (mc *mysqlConn) cancel(err error) {
+-	mc.canceled.Set(err)
+-	mc.cleanup()
++    mc.canceled.Set(err)
++    mc.cleanup()
+ }
+ 
+ // finish is called when the query has succeeded.
+ func (mc *mysqlConn) finish() {
+-	if !mc.watching || mc.finished == nil {
+-		return
+-	}
+-	select {
+-	case mc.finished <- struct{}{}:
+-		mc.watching = false
+-	case <-mc.closech:
+-	}
++    if !mc.watching || mc.finished == nil {
++        return
++    }
++    select {
++    case mc.finished <- struct{}{}:
++        mc.watching = false
++    case <-mc.closech:
++    }
+ }
+ 
+ // Ping implements driver.Pinger interface
+ func (mc *mysqlConn) Ping(ctx context.Context) (err error) {
+-	if mc.closed.Load() {
+-		return driver.ErrBadConn
+-	}
++    if mc.closed.Load() {
++        return driver.ErrBadConn
++    }
+ 
+-	if err = mc.watchCancel(ctx); err != nil {
+-		return
+-	}
+-	defer mc.finish()
++    if err = mc.watchCancel(ctx); err != nil {
++        return
++    }
++    defer mc.finish()
+ 
+-	handleOk := mc.clearResult()
+-	if err = mc.writeCommandPacket(comPing); err != nil {
+-		return mc.markBadConn(err)
+-	}
++    handleOk := mc.clearResult()
++    if err = mc.writeCommandPacket(comPing); err != nil {
++        return mc.markBadConn(err)
++    }
+ 
+-	return handleOk.readResultOK()
++    return handleOk.readResultOK()
+ }
+ 
+ // BeginTx implements driver.ConnBeginTx interface
+ func (mc *mysqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+-	if mc.closed.Load() {
+-		return nil, driver.ErrBadConn
+-	}
++    if mc.closed.Load() {
++        return nil, driver.ErrBadConn
++    }
+ 
+-	if err := mc.watchCancel(ctx); err != nil {
+-		return nil, err
+-	}
+-	defer mc.finish()
++    if err := mc.watchCancel(ctx); err != nil {
++        return nil, err
++    }
++    defer mc.finish()
+ 
+-	if sql.IsolationLevel(opts.Isolation) != sql.LevelDefault {
+-		level, err := mapIsolationLevel(opts.Isolation)
+-		if err != nil {
+-			return nil, err
+-		}
+-		err = mc.exec("SET TRANSACTION ISOLATION LEVEL " + level)
+-		if err != nil {
+-			return nil, err
+-		}
+-	}
++    if sql.IsolationLevel(opts.Isolation) != sql.LevelDefault {
++        level, err := mapIsolationLevel(opts.Isolation)
++        if err != nil {
++            return nil, err
++        }
++        err = mc.exec("SET TRANSACTION ISOLATION LEVEL " + level)
++        if err != nil {
++            return nil, err
++        }
++    }
+ 
+-	return mc.begin(opts.ReadOnly)
++    return mc.begin(opts.ReadOnly)
+ }
+ 
+ func (mc *mysqlConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+-	dargs, err := namedValueToValue(args)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	if err := mc.watchCancel(ctx); err != nil {
+-		return nil, err
+-	}
+-
+-	rows, err := mc.query(query, dargs)
+-	if err != nil {
+-		mc.finish()
+-		return nil, err
+-	}
+-	rows.finish = mc.finish
+-	return rows, err
++    dargs, err := namedValueToValue(args)
++    if err != nil {
++        return nil, err
++    }
++
++    if err := mc.watchCancel(ctx); err != nil {
++        return nil, err
++    }
++
++    startTime := time.Now()
++    anyArgs := make([]any, len(args))
++    for i, nv := range args {
++        anyArgs[i] = nv.Value
++    }
++    
++    ctx = mc.tracer().TraceQueryStart(ctx, QueryInfo{
++        Query:        query,
++        Args:         anyArgs,
++        Database:     mc.cfg.DBName,
++        IsPrepared:   false,
++        ConnectionID: mc.getConnectionID(),
++        StartTime:    startTime,
++    })
++
++    rows, err := mc.query(query, dargs)
++    if err != nil {
++        mc.tracer().TraceQueryEnd(ctx, QueryResult{
++            Duration: time.Since(startTime),
++            Error:    err,
++        })
++        mc.finish()
++        return nil, err
++    }
++    rows.finish = mc.finish
++    rows.traceCtx = ctx
++    rows.traceStart = startTime
++    return rows, err
+ }
+ 
+ func (mc *mysqlConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+-	dargs, err := namedValueToValue(args)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	if err := mc.watchCancel(ctx); err != nil {
+-		return nil, err
+-	}
+-	defer mc.finish()
+-
+-	return mc.Exec(query, dargs)
++    dargs, err := namedValueToValue(args)
++    if err != nil {
++        return nil, err
++    }
++
++    if err := mc.watchCancel(ctx); err != nil {
++        return nil, err
++    }
++    defer mc.finish()
++
++    startTime := time.Now()
++    anyArgs := make([]any, len(args))
++    for i, nv := range args {
++        anyArgs[i] = nv.Value
++    }
++    
++    ctx = mc.tracer().TraceQueryStart(ctx, QueryInfo{
++        Query:        query,
++        Args:         anyArgs,
++        Database:     mc.cfg.DBName,
++        IsPrepared:   false,
++        ConnectionID: mc.getConnectionID(),
++        StartTime:    startTime,
++    })
++
++    result, err := mc.Exec(query, dargs)
++    
++    qr := QueryResult{
++        Duration: time.Since(startTime),
++        Error:    err,
++    }
++    if err == nil && result != nil {
++        if ra, raErr := result.RowsAffected(); raErr == nil {
++            qr.RowsAffected = ra
++        }
++        if li, liErr := result.LastInsertId(); liErr == nil {
++            qr.LastInsertID = li
++        }
++    }
++    mc.tracer().TraceQueryEnd(ctx, qr)
++    
++    return result, err
+ }
+ 
+ func (mc *mysqlConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+-	if err := mc.watchCancel(ctx); err != nil {
+-		return nil, err
+-	}
++    if err := mc.watchCancel(ctx); err != nil {
++        return nil, err
++    }
+ 
+-	stmt, err := mc.Prepare(query)
+-	mc.finish()
+-	if err != nil {
+-		return nil, err
+-	}
++    stmt, err := mc.Prepare(query)
++    mc.finish()
++    if err != nil {
++        return nil, err
++    }
+ 
+-	select {
+-	default:
+-	case <-ctx.Done():
+-		stmt.Close()
+-		return nil, ctx.Err()
+-	}
+-	return stmt, nil
++    select {
++    default:
++    case <-ctx.Done():
++        stmt.Close()
++        return nil, ctx.Err()
++    }
++    return stmt, nil
+ }
+ 
+ func (stmt *mysqlStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+-	dargs, err := namedValueToValue(args)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	if err := stmt.mc.watchCancel(ctx); err != nil {
+-		return nil, err
+-	}
+-
+-	rows, err := stmt.query(dargs)
+-	if err != nil {
+-		stmt.mc.finish()
+-		return nil, err
+-	}
+-	rows.finish = stmt.mc.finish
+-	return rows, err
++    dargs, err := namedValueToValue(args)
++    if err != nil {
++        return nil, err
++    }
++
++    if err := stmt.mc.watchCancel(ctx); err != nil {
++        return nil, err
++    }
++
++    startTime := time.Now()
++    anyArgs := make([]any, len(args))
++    for i, nv := range args {
++        anyArgs[i] = nv.Value
++    }
++    
++    ctx = stmt.mc.tracer().TraceQueryStart(ctx, QueryInfo{
++        Query:        stmt.queryStr,
++        Args:         anyArgs,
++        Database:     stmt.mc.cfg.DBName,
++        IsPrepared:   true,
++        ConnectionID: stmt.mc.getConnectionID(),
++        StartTime:    startTime,
++    })
++
++    rows, err := stmt.query(dargs)
++    if err != nil {
++        stmt.mc.tracer().TraceQueryEnd(ctx, QueryResult{
++            Duration: time.Since(startTime),
++            Error:    err,
++        })
++        stmt.mc.finish()
++        return nil, err
++    }
++    rows.finish = stmt.mc.finish
++    rows.traceCtx = ctx
++    rows.traceStart = startTime
++    return rows, err
+ }
+ 
+ func (stmt *mysqlStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+-	dargs, err := namedValueToValue(args)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	if err := stmt.mc.watchCancel(ctx); err != nil {
+-		return nil, err
+-	}
+-	defer stmt.mc.finish()
+-
+-	return stmt.Exec(dargs)
++    dargs, err := namedValueToValue(args)
++    if err != nil {
++        return nil, err
++    }
++
++    if err := stmt.mc.watchCancel(ctx); err != nil {
++        return nil, err
++    }
++    defer stmt.mc.finish()
++
++    startTime := time.Now()
++    anyArgs := make([]any, len(args))
++    for i, nv := range args {
++        anyArgs[i] = nv.Value
++    }
++    
++    ctx = stmt.mc.tracer().TraceQueryStart(ctx, QueryInfo{
++        Query:        stmt.queryStr,
++        Args:         anyArgs,
++        Database:     stmt.mc.cfg.DBName,
++        IsPrepared:   true,
++        ConnectionID: stmt.mc.getConnectionID(),
++        StartTime:    startTime,
++    })
++
++    result, err := stmt.Exec(dargs)
++    
++    qr := QueryResult{
++        Duration: time.Since(startTime),
++        Error:    err,
++    }
++    if err == nil && result != nil {
++        if ra, raErr := result.RowsAffected(); raErr == nil {
++            qr.RowsAffected = ra
++        }
++        if li, liErr := result.LastInsertId(); liErr == nil {
++            qr.LastInsertID = li
++        }
++    }
++    stmt.mc.tracer().TraceQueryEnd(ctx, qr)
++    
++    return result, err
+ }
+ 
+ func (mc *mysqlConn) watchCancel(ctx context.Context) error {
+-	if mc.watching {
+-		// Reach here if canceled,
+-		// so the connection is already invalid
+-		mc.cleanup()
+-		return nil
+-	}
+-	// When ctx is already cancelled, don't watch it.
+-	if err := ctx.Err(); err != nil {
+-		return err
+-	}
+-	// When ctx is not cancellable, don't watch it.
+-	if ctx.Done() == nil {
+-		return nil
+-	}
+-	// When watcher is not alive, can't watch it.
+-	if mc.watcher == nil {
+-		return nil
+-	}
+-
+-	mc.watching = true
+-	mc.watcher <- ctx
+-	return nil
++    if mc.watching {
++        // Reach here if canceled,
++        // so the connection is already invalid
++        mc.cleanup()
++        return nil
++    }
++    // When ctx is already cancelled, don't watch it.
++    if err := ctx.Err(); err != nil {
++        return err
++    }
++    // When ctx is not cancellable, don't watch it.
++    if ctx.Done() == nil {
++        return nil
++    }
++    // When watcher is not alive, can't watch it.
++    if mc.watcher == nil {
++        return nil
++    }
++
++    mc.watching = true
++    mc.watcher <- ctx
++    return nil
+ }
+ 
+ func (mc *mysqlConn) startWatcher() {
+-	watcher := make(chan context.Context, 1)
+-	mc.watcher = watcher
+-	finished := make(chan struct{})
+-	mc.finished = finished
+-	go func() {
+-		for {
+-			var ctx context.Context
+-			select {
+-			case ctx = <-watcher:
+-			case <-mc.closech:
+-				return
+-			}
+-
+-			select {
+-			case <-ctx.Done():
+-				mc.cancel(ctx.Err())
+-			case <-finished:
+-			case <-mc.closech:
+-				return
+-			}
+-		}
+-	}()
++    watcher := make(chan context.Context, 1)
++    mc.watcher = watcher
++    finished := make(chan struct{})
++    mc.finished = finished
++    go func() {
++        for {
++            var ctx context.Context
++            select {
++            case ctx = <-watcher:
++            case <-mc.closech:
++                return
++            }
++
++            select {
++            case <-ctx.Done():
++                mc.cancel(ctx.Err())
++            case <-finished:
++            case <-mc.closech:
++                return
++            }
++        }
++    }()
+ }
+ 
+ func (mc *mysqlConn) CheckNamedValue(nv *driver.NamedValue) (err error) {
+-	nv.Value, err = converter{}.ConvertValue(nv.Value)
+-	return
++    nv.Value, err = converter{}.ConvertValue(nv.Value)
++    return
+ }
+ 
+ // ResetSession implements driver.SessionResetter.
+ // (From Go 1.10)
+ func (mc *mysqlConn) ResetSession(ctx context.Context) error {
+-	if mc.closed.Load() || mc.buf.busy() {
+-		return driver.ErrBadConn
+-	}
+-
+-	// Perform a stale connection check. We only perform this check for
+-	// the first query on a connection that has been checked out of the
+-	// connection pool: a fresh connection from the pool is more likely
+-	// to be stale, and it has not performed any previous writes that
+-	// could cause data corruption, so it's safe to return ErrBadConn
+-	// if the check fails.
+-	if mc.cfg.CheckConnLiveness {
+-		conn := mc.netConn
+-		if mc.rawConn != nil {
+-			conn = mc.rawConn
+-		}
+-		var err error
+-		if mc.cfg.ReadTimeout != 0 {
+-			err = conn.SetReadDeadline(time.Now().Add(mc.cfg.ReadTimeout))
+-		}
+-		if err == nil {
+-			err = connCheck(conn)
+-		}
+-		if err != nil {
+-			mc.log("closing bad idle connection: ", err)
+-			return driver.ErrBadConn
+-		}
+-	}
+-
+-	return nil
++    if mc.closed.Load() || mc.buf.busy() {
++        return driver.ErrBadConn
++    }
++
++    // Perform a stale connection check. We only perform this check for
++    // the first query on a connection that has been checked out of the
++    // connection pool: a fresh connection from the pool is more likely
++    // to be stale, and it has not performed any previous writes that
++    // could cause data corruption, so it's safe to return ErrBadConn
++    // if the check fails.
++    if mc.cfg.CheckConnLiveness {
++        conn := mc.netConn
++        if mc.rawConn != nil {
++            conn = mc.rawConn
++        }
++        var err error
++        if mc.cfg.ReadTimeout != 0 {
++            err = conn.SetReadDeadline(time.Now().Add(mc.cfg.ReadTimeout))
++        }
++        if err == nil {
++            err = connCheck(conn)
++        }
++        if err != nil {
++            mc.log("closing bad idle connection: ", err)
++            return driver.ErrBadConn
++        }
++    }
++
++    return nil
+ }
+ 
+ // IsValid implements driver.Validator interface
+ // (From Go 1.15)
+ func (mc *mysqlConn) IsValid() bool {
+-	return !mc.closed.Load() && !mc.buf.busy()
++    return !mc.closed.Load() && !mc.buf.busy()
+ }
+ 
+ var _ driver.SessionResetter = &mysqlConn{}
+diff --git a/dsn.go b/dsn.go
+index 89556bf..ad7d72e 100644
+--- a/dsn.go
++++ b/dsn.go
+@@ -9,78 +9,79 @@
+ package mysql
+ 
+ import (
+-	"bytes"
+-	"context"
+-	"crypto/rsa"
+-	"crypto/tls"
+-	"errors"
+-	"fmt"
+-	"math/big"
+-	"net"
+-	"net/url"
+-	"sort"
+-	"strconv"
+-	"strings"
+-	"time"
++    "bytes"
++    "context"
++    "crypto/rsa"
++    "crypto/tls"
++    "errors"
++    "fmt"
++    "math/big"
++    "net"
++    "net/url"
++    "sort"
++    "strconv"
++    "strings"
++    "time"
+ )
+ 
+ var (
+-	errInvalidDSNUnescaped       = errors.New("invalid DSN: did you forget to escape a param value?")
+-	errInvalidDSNAddr            = errors.New("invalid DSN: network address not terminated (missing closing brace)")
+-	errInvalidDSNNoSlash         = errors.New("invalid DSN: missing the slash separating the database name")
+-	errInvalidDSNUnsafeCollation = errors.New("invalid DSN: interpolateParams can not be used with unsafe collations")
++    errInvalidDSNUnescaped       = errors.New("invalid DSN: did you forget to escape a param value?")
++    errInvalidDSNAddr            = errors.New("invalid DSN: network address not terminated (missing closing brace)")
++    errInvalidDSNNoSlash         = errors.New("invalid DSN: missing the slash separating the database name")
++    errInvalidDSNUnsafeCollation = errors.New("invalid DSN: interpolateParams can not be used with unsafe collations")
+ )
+ 
+ // Config is a configuration parsed from a DSN string.
+ // If a new Config is created instead of being parsed from a DSN string,
+ // the NewConfig function should be used, which sets default values.
+ type Config struct {
+-	// non boolean fields
+-
+-	User                 string            // Username
+-	Passwd               string            // Password (requires User)
+-	Net                  string            // Network (e.g. "tcp", "tcp6", "unix". default: "tcp")
+-	Addr                 string            // Address (default: "127.0.0.1:3306" for "tcp" and "/tmp/mysql.sock" for "unix")
+-	DBName               string            // Database name
+-	Params               map[string]string // Connection parameters
+-	ConnectionAttributes string            // Connection Attributes, comma-delimited string of user-defined "key:value" pairs
+-	Collation            string            // Connection collation. When set, this will be set in SET NAMES <charset> COLLATE <collation> query
+-	Loc                  *time.Location    // Location for time.Time values
+-	MaxAllowedPacket     int               // Max packet size allowed
+-	ServerPubKey         string            // Server public key name
+-	TLSConfig            string            // TLS configuration name
+-	TLS                  *tls.Config       // TLS configuration, its priority is higher than TLSConfig
+-	Timeout              time.Duration     // Dial timeout
+-	ReadTimeout          time.Duration     // I/O read timeout
+-	WriteTimeout         time.Duration     // I/O write timeout
+-	Logger               Logger            // Logger
+-	// DialFunc specifies the dial function for creating connections
+-	DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+-
+-	// boolean fields
+-
+-	AllowAllFiles            bool // Allow all files to be used with LOAD DATA LOCAL INFILE
+-	AllowCleartextPasswords  bool // Allows the cleartext client side plugin
+-	AllowFallbackToPlaintext bool // Allows fallback to unencrypted connection if server does not support TLS
+-	AllowNativePasswords     bool // Allows the native password authentication method
+-	AllowOldPasswords        bool // Allows the old insecure password method
+-	CheckConnLiveness        bool // Check connections for liveness before using them
+-	ClientFoundRows          bool // Return number of matching rows instead of rows changed
+-	ColumnsWithAlias         bool // Prepend table alias to column names
+-	InterpolateParams        bool // Interpolate placeholders into query string
+-	MultiStatements          bool // Allow multiple statements in one query
+-	ParseTime                bool // Parse time values to time.Time
+-	RejectReadOnly           bool // Reject read-only connections
+-
+-	// unexported fields. new options should be come here.
+-	// boolean first. alphabetical order.
+-
+-	compress bool // Enable zlib compression
+-
+-	beforeConnect func(context.Context, *Config) error // Invoked before a connection is established
+-	pubKey        *rsa.PublicKey                       // Server public key
+-	timeTruncate  time.Duration                        // Truncate time.Time values to the specified duration
+-	charsets      []string                             // Connection charset. When set, this will be set in SET NAMES <charset> query
++    // non boolean fields
++
++    User                 string            // Username
++    Passwd               string            // Password (requires User)
++    Net                  string            // Network (e.g. "tcp", "tcp6", "unix". default: "tcp")
++    Addr                 string            // Address (default: "127.0.0.1:3306" for "tcp" and "/tmp/mysql.sock" for "unix")
++    DBName               string            // Database name
++    Params               map[string]string // Connection parameters
++    ConnectionAttributes string            // Connection Attributes, comma-delimited string of user-defined "key:value" pairs
++    Collation            string            // Connection collation. When set, this will be set in SET NAMES <charset> COLLATE <collation> query
++    Loc                  *time.Location    // Location for time.Time values
++    MaxAllowedPacket     int               // Max packet size allowed
++    ServerPubKey         string            // Server public key name
++    TLSConfig            string            // TLS configuration name
++    TLS                  *tls.Config       // TLS configuration, its priority is higher than TLSConfig
++    Timeout              time.Duration     // Dial timeout
++    ReadTimeout          time.Duration     // I/O read timeout
++    WriteTimeout         time.Duration     // I/O write timeout
++    Logger               Logger            // Logger
++    // DialFunc specifies the dial function for creating connections
++    DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
++
++    // boolean fields
++
++    AllowAllFiles            bool // Allow all files to be used with LOAD DATA LOCAL INFILE
++    AllowCleartextPasswords  bool // Allows the cleartext client side plugin
++    AllowFallbackToPlaintext bool // Allows fallback to unencrypted connection if server does not support TLS
++    AllowNativePasswords     bool // Allows the native password authentication method
++    AllowOldPasswords        bool // Allows the old insecure password method
++    CheckConnLiveness        bool // Check connections for liveness before using them
++    ClientFoundRows          bool // Return number of matching rows instead of rows changed
++    ColumnsWithAlias         bool // Prepend table alias to column names
++    InterpolateParams        bool // Interpolate placeholders into query string
++    MultiStatements          bool // Allow multiple statements in one query
++    ParseTime                bool // Parse time values to time.Time
++    RejectReadOnly           bool // Reject read-only connections
++
++    // unexported fields. new options should be come here.
++    // boolean first. alphabetical order.
++
++    compress bool // Enable zlib compression
++
++    beforeConnect func(context.Context, *Config) error // Invoked before a connection is established
++    pubKey        *rsa.PublicKey                       // Server public key
++    timeTruncate  time.Duration                        // Truncate time.Time values to the specified duration
++    charsets      []string                             // Connection charset. When set, this will be set in SET NAMES <charset> query
++    tracer        QueryTracer                          // Query tracer for monitoring SQL execution
+ }
+ 
+ // Functional Options Pattern
+@@ -89,50 +90,50 @@ type Option func(*Config) error
+ 
+ // NewConfig creates a new Config and sets default values.
+ func NewConfig() *Config {
+-	cfg := &Config{
+-		Loc:                  time.UTC,
+-		MaxAllowedPacket:     defaultMaxAllowedPacket,
+-		Logger:               defaultLogger,
+-		AllowNativePasswords: true,
+-		CheckConnLiveness:    true,
+-	}
+-	return cfg
++    cfg := &Config{
++        Loc:                  time.UTC,
++        MaxAllowedPacket:     defaultMaxAllowedPacket,
++        Logger:               defaultLogger,
++        AllowNativePasswords: true,
++        CheckConnLiveness:    true,
++    }
++    return cfg
+ }
+ 
+ // Apply applies the given options to the Config object.
+ func (c *Config) Apply(opts ...Option) error {
+-	for _, opt := range opts {
+-		err := opt(c)
+-		if err != nil {
+-			return err
+-		}
+-	}
+-	return nil
++    for _, opt := range opts {
++        err := opt(c)
++        if err != nil {
++            return err
++        }
++    }
++    return nil
+ }
+ 
+ // TimeTruncate sets the time duration to truncate time.Time values in
+ // query parameters.
+ func TimeTruncate(d time.Duration) Option {
+-	return func(cfg *Config) error {
+-		cfg.timeTruncate = d
+-		return nil
+-	}
++    return func(cfg *Config) error {
++        cfg.timeTruncate = d
++        return nil
++    }
+ }
+ 
+ // BeforeConnect sets the function to be invoked before a connection is established.
+ func BeforeConnect(fn func(context.Context, *Config) error) Option {
+-	return func(cfg *Config) error {
+-		cfg.beforeConnect = fn
+-		return nil
+-	}
++    return func(cfg *Config) error {
++        cfg.beforeConnect = fn
++        return nil
++    }
+ }
+ 
+ // EnableCompress sets the compression mode.
+ func EnableCompression(yes bool) Option {
+-	return func(cfg *Config) error {
+-		cfg.compress = yes
+-		return nil
+-	}
++    return func(cfg *Config) error {
++        cfg.compress = yes
++        return nil
++    }
+ }
+ 
+ // Charset sets the connection charset and collation.
+@@ -143,108 +144,108 @@ func EnableCompression(yes bool) Option {
+ // When collation is not specified, `SET NAMES <charset>` command is sent when the connection is established.
+ // When collation is specified, `SET NAMES <charset> COLLATE <collation>` command is sent when the connection is established.
+ func Charset(charset, collation string) Option {
+-	return func(cfg *Config) error {
+-		cfg.charsets = []string{charset}
+-		cfg.Collation = collation
+-		return nil
+-	}
++    return func(cfg *Config) error {
++        cfg.charsets = []string{charset}
++        cfg.Collation = collation
++        return nil
++    }
+ }
+ 
+ func (cfg *Config) Clone() *Config {
+-	cp := *cfg
+-	if cp.TLS != nil {
+-		cp.TLS = cfg.TLS.Clone()
+-	}
+-	if len(cp.Params) > 0 {
+-		cp.Params = make(map[string]string, len(cfg.Params))
+-		for k, v := range cfg.Params {
+-			cp.Params[k] = v
+-		}
+-	}
+-	if cfg.pubKey != nil {
+-		cp.pubKey = &rsa.PublicKey{
+-			N: new(big.Int).Set(cfg.pubKey.N),
+-			E: cfg.pubKey.E,
+-		}
+-	}
+-	return &cp
++    cp := *cfg
++    if cp.TLS != nil {
++        cp.TLS = cfg.TLS.Clone()
++    }
++    if len(cp.Params) > 0 {
++        cp.Params = make(map[string]string, len(cfg.Params))
++        for k, v := range cfg.Params {
++            cp.Params[k] = v
++        }
++    }
++    if cfg.pubKey != nil {
++        cp.pubKey = &rsa.PublicKey{
++            N: new(big.Int).Set(cfg.pubKey.N),
++            E: cfg.pubKey.E,
++        }
++    }
++    return &cp
+ }
+ 
+ func (cfg *Config) normalize() error {
+-	if cfg.InterpolateParams && cfg.Collation != "" && unsafeCollations[cfg.Collation] {
+-		return errInvalidDSNUnsafeCollation
+-	}
+-
+-	// Set default network if empty
+-	if cfg.Net == "" {
+-		cfg.Net = "tcp"
+-	}
+-
+-	// Set default address if empty
+-	if cfg.Addr == "" {
+-		switch cfg.Net {
+-		case "tcp":
+-			cfg.Addr = "127.0.0.1:3306"
+-		case "unix":
+-			cfg.Addr = "/tmp/mysql.sock"
+-		default:
+-			return errors.New("default addr for network '" + cfg.Net + "' unknown")
+-		}
+-	} else if cfg.Net == "tcp" {
+-		cfg.Addr = ensureHavePort(cfg.Addr)
+-	}
+-
+-	if cfg.TLS == nil {
+-		switch cfg.TLSConfig {
+-		case "false", "":
+-			// don't set anything
+-		case "true":
+-			cfg.TLS = &tls.Config{}
+-		case "skip-verify":
+-			cfg.TLS = &tls.Config{InsecureSkipVerify: true}
+-		case "preferred":
+-			cfg.TLS = &tls.Config{InsecureSkipVerify: true}
+-			cfg.AllowFallbackToPlaintext = true
+-		default:
+-			cfg.TLS = getTLSConfigClone(cfg.TLSConfig)
+-			if cfg.TLS == nil {
+-				return errors.New("invalid value / unknown config name: " + cfg.TLSConfig)
+-			}
+-		}
+-	}
+-
+-	if cfg.TLS != nil && cfg.TLS.ServerName == "" && !cfg.TLS.InsecureSkipVerify {
+-		host, _, err := net.SplitHostPort(cfg.Addr)
+-		if err == nil {
+-			cfg.TLS.ServerName = host
+-		}
+-	}
+-
+-	if cfg.ServerPubKey != "" {
+-		cfg.pubKey = getServerPubKey(cfg.ServerPubKey)
+-		if cfg.pubKey == nil {
+-			return errors.New("invalid value / unknown server pub key name: " + cfg.ServerPubKey)
+-		}
+-	}
+-
+-	if cfg.Logger == nil {
+-		cfg.Logger = defaultLogger
+-	}
+-
+-	return nil
++    if cfg.InterpolateParams && cfg.Collation != "" && unsafeCollations[cfg.Collation] {
++        return errInvalidDSNUnsafeCollation
++    }
++
++    // Set default network if empty
++    if cfg.Net == "" {
++        cfg.Net = "tcp"
++    }
++
++    // Set default address if empty
++    if cfg.Addr == "" {
++        switch cfg.Net {
++        case "tcp":
++            cfg.Addr = "127.0.0.1:3306"
++        case "unix":
++            cfg.Addr = "/tmp/mysql.sock"
++        default:
++            return errors.New("default addr for network '" + cfg.Net + "' unknown")
++        }
++    } else if cfg.Net == "tcp" {
++        cfg.Addr = ensureHavePort(cfg.Addr)
++    }
++
++    if cfg.TLS == nil {
++        switch cfg.TLSConfig {
++        case "false", "":
++            // don't set anything
++        case "true":
++            cfg.TLS = &tls.Config{}
++        case "skip-verify":
++            cfg.TLS = &tls.Config{InsecureSkipVerify: true}
++        case "preferred":
++            cfg.TLS = &tls.Config{InsecureSkipVerify: true}
++            cfg.AllowFallbackToPlaintext = true
++        default:
++            cfg.TLS = getTLSConfigClone(cfg.TLSConfig)
++            if cfg.TLS == nil {
++                return errors.New("invalid value / unknown config name: " + cfg.TLSConfig)
++            }
++        }
++    }
++
++    if cfg.TLS != nil && cfg.TLS.ServerName == "" && !cfg.TLS.InsecureSkipVerify {
++        host, _, err := net.SplitHostPort(cfg.Addr)
++        if err == nil {
++            cfg.TLS.ServerName = host
++        }
++    }
++
++    if cfg.ServerPubKey != "" {
++        cfg.pubKey = getServerPubKey(cfg.ServerPubKey)
++        if cfg.pubKey == nil {
++            return errors.New("invalid value / unknown server pub key name: " + cfg.ServerPubKey)
++        }
++    }
++
++    if cfg.Logger == nil {
++        cfg.Logger = defaultLogger
++    }
++
++    return nil
+ }
+ 
+ func writeDSNParam(buf *bytes.Buffer, hasParam *bool, name, value string) {
+-	buf.Grow(1 + len(name) + 1 + len(value))
+-	if !*hasParam {
+-		*hasParam = true
+-		buf.WriteByte('?')
+-	} else {
+-		buf.WriteByte('&')
+-	}
+-	buf.WriteString(name)
+-	buf.WriteByte('=')
+-	buf.WriteString(value)
++    buf.Grow(1 + len(name) + 1 + len(value))
++    if !*hasParam {
++        *hasParam = true
++        buf.WriteByte('?')
++    } else {
++        buf.WriteByte('&')
++    }
++    buf.WriteString(name)
++    buf.WriteByte('=')
++    buf.WriteString(value)
+ }
+ 
+ // FormatDSN formats the given Config into a DSN string which can be passed to
+@@ -252,450 +253,450 @@ func writeDSNParam(buf *bytes.Buffer, hasParam *bool, name, value string) {
+ //
+ // Note: use [NewConnector] and [database/sql.OpenDB] to open a connection from a [*Config].
+ func (cfg *Config) FormatDSN() string {
+-	var buf bytes.Buffer
+-
+-	// [username[:password]@]
+-	if len(cfg.User) > 0 {
+-		buf.WriteString(cfg.User)
+-		if len(cfg.Passwd) > 0 {
+-			buf.WriteByte(':')
+-			buf.WriteString(cfg.Passwd)
+-		}
+-		buf.WriteByte('@')
+-	}
+-
+-	// [protocol[(address)]]
+-	if len(cfg.Net) > 0 {
+-		buf.WriteString(cfg.Net)
+-		if len(cfg.Addr) > 0 {
+-			buf.WriteByte('(')
+-			buf.WriteString(cfg.Addr)
+-			buf.WriteByte(')')
+-		}
+-	}
+-
+-	// /dbname
+-	buf.WriteByte('/')
+-	buf.WriteString(url.PathEscape(cfg.DBName))
+-
+-	// [?param1=value1&...&paramN=valueN]
+-	hasParam := false
+-
+-	if cfg.AllowAllFiles {
+-		hasParam = true
+-		buf.WriteString("?allowAllFiles=true")
+-	}
+-
+-	if cfg.AllowCleartextPasswords {
+-		writeDSNParam(&buf, &hasParam, "allowCleartextPasswords", "true")
+-	}
+-
+-	if cfg.AllowFallbackToPlaintext {
+-		writeDSNParam(&buf, &hasParam, "allowFallbackToPlaintext", "true")
+-	}
+-
+-	if !cfg.AllowNativePasswords {
+-		writeDSNParam(&buf, &hasParam, "allowNativePasswords", "false")
+-	}
+-
+-	if cfg.AllowOldPasswords {
+-		writeDSNParam(&buf, &hasParam, "allowOldPasswords", "true")
+-	}
+-
+-	if !cfg.CheckConnLiveness {
+-		writeDSNParam(&buf, &hasParam, "checkConnLiveness", "false")
+-	}
+-
+-	if cfg.ClientFoundRows {
+-		writeDSNParam(&buf, &hasParam, "clientFoundRows", "true")
+-	}
+-
+-	if charsets := cfg.charsets; len(charsets) > 0 {
+-		writeDSNParam(&buf, &hasParam, "charset", strings.Join(charsets, ","))
+-	}
+-
+-	if col := cfg.Collation; col != "" {
+-		writeDSNParam(&buf, &hasParam, "collation", col)
+-	}
+-
+-	if cfg.ColumnsWithAlias {
+-		writeDSNParam(&buf, &hasParam, "columnsWithAlias", "true")
+-	}
+-
+-	if cfg.ConnectionAttributes != "" {
+-		writeDSNParam(&buf, &hasParam, "connectionAttributes", url.QueryEscape(cfg.ConnectionAttributes))
+-	}
+-
+-	if cfg.compress {
+-		writeDSNParam(&buf, &hasParam, "compress", "true")
+-	}
+-
+-	if cfg.InterpolateParams {
+-		writeDSNParam(&buf, &hasParam, "interpolateParams", "true")
+-	}
+-
+-	if cfg.Loc != time.UTC && cfg.Loc != nil {
+-		writeDSNParam(&buf, &hasParam, "loc", url.QueryEscape(cfg.Loc.String()))
+-	}
+-
+-	if cfg.MultiStatements {
+-		writeDSNParam(&buf, &hasParam, "multiStatements", "true")
+-	}
+-
+-	if cfg.ParseTime {
+-		writeDSNParam(&buf, &hasParam, "parseTime", "true")
+-	}
+-
+-	if cfg.timeTruncate > 0 {
+-		writeDSNParam(&buf, &hasParam, "timeTruncate", cfg.timeTruncate.String())
+-	}
+-
+-	if cfg.ReadTimeout > 0 {
+-		writeDSNParam(&buf, &hasParam, "readTimeout", cfg.ReadTimeout.String())
+-	}
+-
+-	if cfg.RejectReadOnly {
+-		writeDSNParam(&buf, &hasParam, "rejectReadOnly", "true")
+-	}
+-
+-	if len(cfg.ServerPubKey) > 0 {
+-		writeDSNParam(&buf, &hasParam, "serverPubKey", url.QueryEscape(cfg.ServerPubKey))
+-	}
+-
+-	if cfg.Timeout > 0 {
+-		writeDSNParam(&buf, &hasParam, "timeout", cfg.Timeout.String())
+-	}
+-
+-	if len(cfg.TLSConfig) > 0 {
+-		writeDSNParam(&buf, &hasParam, "tls", url.QueryEscape(cfg.TLSConfig))
+-	}
+-
+-	if cfg.WriteTimeout > 0 {
+-		writeDSNParam(&buf, &hasParam, "writeTimeout", cfg.WriteTimeout.String())
+-	}
+-
+-	if cfg.MaxAllowedPacket != defaultMaxAllowedPacket {
+-		writeDSNParam(&buf, &hasParam, "maxAllowedPacket", strconv.Itoa(cfg.MaxAllowedPacket))
+-	}
+-
+-	// other params
+-	if cfg.Params != nil {
+-		var params []string
+-		for param := range cfg.Params {
+-			params = append(params, param)
+-		}
+-		sort.Strings(params)
+-		for _, param := range params {
+-			writeDSNParam(&buf, &hasParam, param, url.QueryEscape(cfg.Params[param]))
+-		}
+-	}
+-
+-	return buf.String()
++    var buf bytes.Buffer
++
++    // [username[:password]@]
++    if len(cfg.User) > 0 {
++        buf.WriteString(cfg.User)
++        if len(cfg.Passwd) > 0 {
++            buf.WriteByte(':')
++            buf.WriteString(cfg.Passwd)
++        }
++        buf.WriteByte('@')
++    }
++
++    // [protocol[(address)]]
++    if len(cfg.Net) > 0 {
++        buf.WriteString(cfg.Net)
++        if len(cfg.Addr) > 0 {
++            buf.WriteByte('(')
++            buf.WriteString(cfg.Addr)
++            buf.WriteByte(')')
++        }
++    }
++
++    // /dbname
++    buf.WriteByte('/')
++    buf.WriteString(url.PathEscape(cfg.DBName))
++
++    // [?param1=value1&...&paramN=valueN]
++    hasParam := false
++
++    if cfg.AllowAllFiles {
++        hasParam = true
++        buf.WriteString("?allowAllFiles=true")
++    }
++
++    if cfg.AllowCleartextPasswords {
++        writeDSNParam(&buf, &hasParam, "allowCleartextPasswords", "true")
++    }
++
++    if cfg.AllowFallbackToPlaintext {
++        writeDSNParam(&buf, &hasParam, "allowFallbackToPlaintext", "true")
++    }
++
++    if !cfg.AllowNativePasswords {
++        writeDSNParam(&buf, &hasParam, "allowNativePasswords", "false")
++    }
++
++    if cfg.AllowOldPasswords {
++        writeDSNParam(&buf, &hasParam, "allowOldPasswords", "true")
++    }
++
++    if !cfg.CheckConnLiveness {
++        writeDSNParam(&buf, &hasParam, "checkConnLiveness", "false")
++    }
++
++    if cfg.ClientFoundRows {
++        writeDSNParam(&buf, &hasParam, "clientFoundRows", "true")
++    }
++
++    if charsets := cfg.charsets; len(charsets) > 0 {
++        writeDSNParam(&buf, &hasParam, "charset", strings.Join(charsets, ","))
++    }
++
++    if col := cfg.Collation; col != "" {
++        writeDSNParam(&buf, &hasParam, "collation", col)
++    }
++
++    if cfg.ColumnsWithAlias {
++        writeDSNParam(&buf, &hasParam, "columnsWithAlias", "true")
++    }
++
++    if cfg.ConnectionAttributes != "" {
++        writeDSNParam(&buf, &hasParam, "connectionAttributes", url.QueryEscape(cfg.ConnectionAttributes))
++    }
++
++    if cfg.compress {
++        writeDSNParam(&buf, &hasParam, "compress", "true")
++    }
++
++    if cfg.InterpolateParams {
++        writeDSNParam(&buf, &hasParam, "interpolateParams", "true")
++    }
++
++    if cfg.Loc != time.UTC && cfg.Loc != nil {
++        writeDSNParam(&buf, &hasParam, "loc", url.QueryEscape(cfg.Loc.String()))
++    }
++
++    if cfg.MultiStatements {
++        writeDSNParam(&buf, &hasParam, "multiStatements", "true")
++    }
++
++    if cfg.ParseTime {
++        writeDSNParam(&buf, &hasParam, "parseTime", "true")
++    }
++
++    if cfg.timeTruncate > 0 {
++        writeDSNParam(&buf, &hasParam, "timeTruncate", cfg.timeTruncate.String())
++    }
++
++    if cfg.ReadTimeout > 0 {
++        writeDSNParam(&buf, &hasParam, "readTimeout", cfg.ReadTimeout.String())
++    }
++
++    if cfg.RejectReadOnly {
++        writeDSNParam(&buf, &hasParam, "rejectReadOnly", "true")
++    }
++
++    if len(cfg.ServerPubKey) > 0 {
++        writeDSNParam(&buf, &hasParam, "serverPubKey", url.QueryEscape(cfg.ServerPubKey))
++    }
++
++    if cfg.Timeout > 0 {
++        writeDSNParam(&buf, &hasParam, "timeout", cfg.Timeout.String())
++    }
++
++    if len(cfg.TLSConfig) > 0 {
++        writeDSNParam(&buf, &hasParam, "tls", url.QueryEscape(cfg.TLSConfig))
++    }
++
++    if cfg.WriteTimeout > 0 {
++        writeDSNParam(&buf, &hasParam, "writeTimeout", cfg.WriteTimeout.String())
++    }
++
++    if cfg.MaxAllowedPacket != defaultMaxAllowedPacket {
++        writeDSNParam(&buf, &hasParam, "maxAllowedPacket", strconv.Itoa(cfg.MaxAllowedPacket))
++    }
++
++    // other params
++    if cfg.Params != nil {
++        var params []string
++        for param := range cfg.Params {
++            params = append(params, param)
++        }
++        sort.Strings(params)
++        for _, param := range params {
++            writeDSNParam(&buf, &hasParam, param, url.QueryEscape(cfg.Params[param]))
++        }
++    }
++
++    return buf.String()
+ }
+ 
+ // ParseDSN parses the DSN string to a Config
+ func ParseDSN(dsn string) (cfg *Config, err error) {
+-	// New config with some default values
+-	cfg = NewConfig()
+-
+-	// [user[:password]@][net[(addr)]]/dbname[?param1=value1&paramN=valueN]
+-	// Find the last '/' (since the password or the net addr might contain a '/')
+-	foundSlash := false
+-	for i := len(dsn) - 1; i >= 0; i-- {
+-		if dsn[i] == '/' {
+-			foundSlash = true
+-			var j, k int
+-
+-			// left part is empty if i <= 0
+-			if i > 0 {
+-				// [username[:password]@][protocol[(address)]]
+-				// Find the last '@' in dsn[:i]
+-				for j = i; j >= 0; j-- {
+-					if dsn[j] == '@' {
+-						// username[:password]
+-						// Find the first ':' in dsn[:j]
+-						for k = 0; k < j; k++ { // We cannot use k = range j here, because we use dsn[:k] below
+-							if dsn[k] == ':' {
+-								cfg.Passwd = dsn[k+1 : j]
+-								break
+-							}
+-						}
+-						cfg.User = dsn[:k]
+-
+-						break
+-					}
+-				}
+-
+-				// [protocol[(address)]]
+-				// Find the first '(' in dsn[j+1:i]
+-				for k = j + 1; k < i; k++ {
+-					if dsn[k] == '(' {
+-						// dsn[i-1] must be == ')' if an address is specified
+-						if dsn[i-1] != ')' {
+-							if strings.ContainsRune(dsn[k+1:i], ')') {
+-								return nil, errInvalidDSNUnescaped
+-							}
+-							return nil, errInvalidDSNAddr
+-						}
+-						cfg.Addr = dsn[k+1 : i-1]
+-						break
+-					}
+-				}
+-				cfg.Net = dsn[j+1 : k]
+-			}
+-
+-			// dbname[?param1=value1&...&paramN=valueN]
+-			// Find the first '?' in dsn[i+1:]
+-			for j = i + 1; j < len(dsn); j++ {
+-				if dsn[j] == '?' {
+-					if err = parseDSNParams(cfg, dsn[j+1:]); err != nil {
+-						return
+-					}
+-					break
+-				}
+-			}
+-
+-			dbname := dsn[i+1 : j]
+-			if cfg.DBName, err = url.PathUnescape(dbname); err != nil {
+-				return nil, fmt.Errorf("invalid dbname %q: %w", dbname, err)
+-			}
+-
+-			break
+-		}
+-	}
+-
+-	if !foundSlash && len(dsn) > 0 {
+-		return nil, errInvalidDSNNoSlash
+-	}
+-
+-	if err = cfg.normalize(); err != nil {
+-		return nil, err
+-	}
+-	return
++    // New config with some default values
++    cfg = NewConfig()
++
++    // [user[:password]@][net[(addr)]]/dbname[?param1=value1&paramN=valueN]
++    // Find the last '/' (since the password or the net addr might contain a '/')
++    foundSlash := false
++    for i := len(dsn) - 1; i >= 0; i-- {
++        if dsn[i] == '/' {
++            foundSlash = true
++            var j, k int
++
++            // left part is empty if i <= 0
++            if i > 0 {
++                // [username[:password]@][protocol[(address)]]
++                // Find the last '@' in dsn[:i]
++                for j = i; j >= 0; j-- {
++                    if dsn[j] == '@' {
++                        // username[:password]
++                        // Find the first ':' in dsn[:j]
++                        for k = 0; k < j; k++ { // We cannot use k = range j here, because we use dsn[:k] below
++                            if dsn[k] == ':' {
++                                cfg.Passwd = dsn[k+1 : j]
++                                break
++                            }
++                        }
++                        cfg.User = dsn[:k]
++
++                        break
++                    }
++                }
++
++                // [protocol[(address)]]
++                // Find the first '(' in dsn[j+1:i]
++                for k = j + 1; k < i; k++ {
++                    if dsn[k] == '(' {
++                        // dsn[i-1] must be == ')' if an address is specified
++                        if dsn[i-1] != ')' {
++                            if strings.ContainsRune(dsn[k+1:i], ')') {
++                                return nil, errInvalidDSNUnescaped
++                            }
++                            return nil, errInvalidDSNAddr
++                        }
++                        cfg.Addr = dsn[k+1 : i-1]
++                        break
++                    }
++                }
++                cfg.Net = dsn[j+1 : k]
++            }
++
++            // dbname[?param1=value1&...&paramN=valueN]
++            // Find the first '?' in dsn[i+1:]
++            for j = i + 1; j < len(dsn); j++ {
++                if dsn[j] == '?' {
++                    if err = parseDSNParams(cfg, dsn[j+1:]); err != nil {
++                        return
++                    }
++                    break
++                }
++            }
++
++            dbname := dsn[i+1 : j]
++            if cfg.DBName, err = url.PathUnescape(dbname); err != nil {
++                return nil, fmt.Errorf("invalid dbname %q: %w", dbname, err)
++            }
++
++            break
++        }
++    }
++
++    if !foundSlash && len(dsn) > 0 {
++        return nil, errInvalidDSNNoSlash
++    }
++
++    if err = cfg.normalize(); err != nil {
++        return nil, err
++    }
++    return
+ }
+ 
+ // parseDSNParams parses the DSN "query string"
+ // Values must be url.QueryEscape'ed
+ func parseDSNParams(cfg *Config, params string) (err error) {
+-	for _, v := range strings.Split(params, "&") {
+-		key, value, found := strings.Cut(v, "=")
+-		if !found {
+-			continue
+-		}
+-
+-		// cfg params
+-		switch key {
+-		// Disable INFILE allowlist / enable all files
+-		case "allowAllFiles":
+-			var isBool bool
+-			cfg.AllowAllFiles, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// Use cleartext authentication mode (MySQL 5.5.10+)
+-		case "allowCleartextPasswords":
+-			var isBool bool
+-			cfg.AllowCleartextPasswords, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// Allow fallback to unencrypted connection if server does not support TLS
+-		case "allowFallbackToPlaintext":
+-			var isBool bool
+-			cfg.AllowFallbackToPlaintext, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// Use native password authentication
+-		case "allowNativePasswords":
+-			var isBool bool
+-			cfg.AllowNativePasswords, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// Use old authentication mode (pre MySQL 4.1)
+-		case "allowOldPasswords":
+-			var isBool bool
+-			cfg.AllowOldPasswords, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// Check connections for Liveness before using them
+-		case "checkConnLiveness":
+-			var isBool bool
+-			cfg.CheckConnLiveness, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// Switch "rowsAffected" mode
+-		case "clientFoundRows":
+-			var isBool bool
+-			cfg.ClientFoundRows, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// charset
+-		case "charset":
+-			cfg.charsets = strings.Split(value, ",")
+-
+-		// Collation
+-		case "collation":
+-			cfg.Collation = value
+-
+-		case "columnsWithAlias":
+-			var isBool bool
+-			cfg.ColumnsWithAlias, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// Compression
+-		case "compress":
+-			var isBool bool
+-			cfg.compress, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// Enable client side placeholder substitution
+-		case "interpolateParams":
+-			var isBool bool
+-			cfg.InterpolateParams, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// Time Location
+-		case "loc":
+-			if value, err = url.QueryUnescape(value); err != nil {
+-				return
+-			}
+-			cfg.Loc, err = time.LoadLocation(value)
+-			if err != nil {
+-				return
+-			}
+-
+-		// multiple statements in one query
+-		case "multiStatements":
+-			var isBool bool
+-			cfg.MultiStatements, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// time.Time parsing
+-		case "parseTime":
+-			var isBool bool
+-			cfg.ParseTime, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// time.Time truncation
+-		case "timeTruncate":
+-			cfg.timeTruncate, err = time.ParseDuration(value)
+-			if err != nil {
+-				return fmt.Errorf("invalid timeTruncate value: %v, error: %w", value, err)
+-			}
+-
+-		// I/O read Timeout
+-		case "readTimeout":
+-			cfg.ReadTimeout, err = time.ParseDuration(value)
+-			if err != nil {
+-				return
+-			}
+-
+-		// Reject read-only connections
+-		case "rejectReadOnly":
+-			var isBool bool
+-			cfg.RejectReadOnly, isBool = readBool(value)
+-			if !isBool {
+-				return errors.New("invalid bool value: " + value)
+-			}
+-
+-		// Server public key
+-		case "serverPubKey":
+-			name, err := url.QueryUnescape(value)
+-			if err != nil {
+-				return fmt.Errorf("invalid value for server pub key name: %v", err)
+-			}
+-			cfg.ServerPubKey = name
+-
+-		// Strict mode
+-		case "strict":
+-			panic("strict mode has been removed. See https://github.com/go-sql-driver/mysql/wiki/strict-mode")
+-
+-		// Dial Timeout
+-		case "timeout":
+-			cfg.Timeout, err = time.ParseDuration(value)
+-			if err != nil {
+-				return
+-			}
+-
+-		// TLS-Encryption
+-		case "tls":
+-			boolValue, isBool := readBool(value)
+-			if isBool {
+-				if boolValue {
+-					cfg.TLSConfig = "true"
+-				} else {
+-					cfg.TLSConfig = "false"
+-				}
+-			} else if vl := strings.ToLower(value); vl == "skip-verify" || vl == "preferred" {
+-				cfg.TLSConfig = vl
+-			} else {
+-				name, err := url.QueryUnescape(value)
+-				if err != nil {
+-					return fmt.Errorf("invalid value for TLS config name: %v", err)
+-				}
+-				cfg.TLSConfig = name
+-			}
+-
+-		// I/O write Timeout
+-		case "writeTimeout":
+-			cfg.WriteTimeout, err = time.ParseDuration(value)
+-			if err != nil {
+-				return
+-			}
+-		case "maxAllowedPacket":
+-			cfg.MaxAllowedPacket, err = strconv.Atoi(value)
+-			if err != nil {
+-				return
+-			}
+-
+-		// Connection attributes
+-		case "connectionAttributes":
+-			connectionAttributes, err := url.QueryUnescape(value)
+-			if err != nil {
+-				return fmt.Errorf("invalid connectionAttributes value: %v", err)
+-			}
+-			cfg.ConnectionAttributes = connectionAttributes
+-
+-		default:
+-			// lazy init
+-			if cfg.Params == nil {
+-				cfg.Params = make(map[string]string)
+-			}
+-
+-			if cfg.Params[key], err = url.QueryUnescape(value); err != nil {
+-				return
+-			}
+-		}
+-	}
+-
+-	return
++    for _, v := range strings.Split(params, "&") {
++        key, value, found := strings.Cut(v, "=")
++        if !found {
++            continue
++        }
++
++        // cfg params
++        switch key {
++        // Disable INFILE allowlist / enable all files
++        case "allowAllFiles":
++            var isBool bool
++            cfg.AllowAllFiles, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // Use cleartext authentication mode (MySQL 5.5.10+)
++        case "allowCleartextPasswords":
++            var isBool bool
++            cfg.AllowCleartextPasswords, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // Allow fallback to unencrypted connection if server does not support TLS
++        case "allowFallbackToPlaintext":
++            var isBool bool
++            cfg.AllowFallbackToPlaintext, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // Use native password authentication
++        case "allowNativePasswords":
++            var isBool bool
++            cfg.AllowNativePasswords, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // Use old authentication mode (pre MySQL 4.1)
++        case "allowOldPasswords":
++            var isBool bool
++            cfg.AllowOldPasswords, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // Check connections for Liveness before using them
++        case "checkConnLiveness":
++            var isBool bool
++            cfg.CheckConnLiveness, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // Switch "rowsAffected" mode
++        case "clientFoundRows":
++            var isBool bool
++            cfg.ClientFoundRows, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // charset
++        case "charset":
++            cfg.charsets = strings.Split(value, ",")
++
++        // Collation
++        case "collation":
++            cfg.Collation = value
++
++        case "columnsWithAlias":
++            var isBool bool
++            cfg.ColumnsWithAlias, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // Compression
++        case "compress":
++            var isBool bool
++            cfg.compress, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // Enable client side placeholder substitution
++        case "interpolateParams":
++            var isBool bool
++            cfg.InterpolateParams, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // Time Location
++        case "loc":
++            if value, err = url.QueryUnescape(value); err != nil {
++                return
++            }
++            cfg.Loc, err = time.LoadLocation(value)
++            if err != nil {
++                return
++            }
++
++        // multiple statements in one query
++        case "multiStatements":
++            var isBool bool
++            cfg.MultiStatements, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // time.Time parsing
++        case "parseTime":
++            var isBool bool
++            cfg.ParseTime, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // time.Time truncation
++        case "timeTruncate":
++            cfg.timeTruncate, err = time.ParseDuration(value)
++            if err != nil {
++                return fmt.Errorf("invalid timeTruncate value: %v, error: %w", value, err)
++            }
++
++        // I/O read Timeout
++        case "readTimeout":
++            cfg.ReadTimeout, err = time.ParseDuration(value)
++            if err != nil {
++                return
++            }
++
++        // Reject read-only connections
++        case "rejectReadOnly":
++            var isBool bool
++            cfg.RejectReadOnly, isBool = readBool(value)
++            if !isBool {
++                return errors.New("invalid bool value: " + value)
++            }
++
++        // Server public key
++        case "serverPubKey":
++            name, err := url.QueryUnescape(value)
++            if err != nil {
++                return fmt.Errorf("invalid value for server pub key name: %v", err)
++            }
++            cfg.ServerPubKey = name
++
++        // Strict mode
++        case "strict":
++            panic("strict mode has been removed. See https://github.com/go-sql-driver/mysql/wiki/strict-mode")
++
++        // Dial Timeout
++        case "timeout":
++            cfg.Timeout, err = time.ParseDuration(value)
++            if err != nil {
++                return
++            }
++
++        // TLS-Encryption
++        case "tls":
++            boolValue, isBool := readBool(value)
++            if isBool {
++                if boolValue {
++                    cfg.TLSConfig = "true"
++                } else {
++                    cfg.TLSConfig = "false"
++                }
++            } else if vl := strings.ToLower(value); vl == "skip-verify" || vl == "preferred" {
++                cfg.TLSConfig = vl
++            } else {
++                name, err := url.QueryUnescape(value)
++                if err != nil {
++                    return fmt.Errorf("invalid value for TLS config name: %v", err)
++                }
++                cfg.TLSConfig = name
++            }
++
++        // I/O write Timeout
++        case "writeTimeout":
++            cfg.WriteTimeout, err = time.ParseDuration(value)
++            if err != nil {
++                return
++            }
++        case "maxAllowedPacket":
++            cfg.MaxAllowedPacket, err = strconv.Atoi(value)
++            if err != nil {
++                return
++            }
++
++        // Connection attributes
++        case "connectionAttributes":
++            connectionAttributes, err := url.QueryUnescape(value)
++            if err != nil {
++                return fmt.Errorf("invalid connectionAttributes value: %v", err)
++            }
++            cfg.ConnectionAttributes = connectionAttributes
++
++        default:
++            // lazy init
++            if cfg.Params == nil {
++                cfg.Params = make(map[string]string)
++            }
++
++            if cfg.Params[key], err = url.QueryUnescape(value); err != nil {
++                return
++            }
++        }
++    }
++
++    return
+ }
+ 
+ func ensureHavePort(addr string) string {
+-	if _, _, err := net.SplitHostPort(addr); err != nil {
+-		return net.JoinHostPort(addr, "3306")
+-	}
+-	return addr
++    if _, _, err := net.SplitHostPort(addr); err != nil {
++        return net.JoinHostPort(addr, "3306")
++    }
++    return addr
+ }
+diff --git a/rows.go b/rows.go
+index 190e75f..ae55997 100644
+--- a/rows.go
++++ b/rows.go
+@@ -9,217 +9,237 @@
+ package mysql
+ 
+ import (
+-	"database/sql/driver"
+-	"io"
+-	"math"
+-	"reflect"
++    "context"
++    "database/sql/driver"
++    "io"
++    "math"
++    "reflect"
++    "time"
+ )
+ 
+ type resultSet struct {
+-	columns     []mysqlField
+-	columnNames []string
+-	done        bool
++    columns     []mysqlField
++    columnNames []string
++    done        bool
+ }
+ 
+ type mysqlRows struct {
+-	mc     *mysqlConn
+-	rs     resultSet
+-	finish func()
++    mc         *mysqlConn
++    rs         resultSet
++    finish     func()
++    traceCtx   context.Context
++    traceStart time.Time
+ }
+ 
+ type binaryRows struct {
+-	mysqlRows
++    mysqlRows
+ }
+ 
+ type textRows struct {
+-	mysqlRows
++    mysqlRows
+ }
+ 
+ func (rows *mysqlRows) Columns() []string {
+-	if rows.rs.columnNames != nil {
+-		return rows.rs.columnNames
+-	}
+-
+-	columns := make([]string, len(rows.rs.columns))
+-	if rows.mc != nil && rows.mc.cfg.ColumnsWithAlias {
+-		for i := range columns {
+-			if tableName := rows.rs.columns[i].tableName; len(tableName) > 0 {
+-				columns[i] = tableName + "." + rows.rs.columns[i].name
+-			} else {
+-				columns[i] = rows.rs.columns[i].name
+-			}
+-		}
+-	} else {
+-		for i := range columns {
+-			columns[i] = rows.rs.columns[i].name
+-		}
+-	}
+-
+-	rows.rs.columnNames = columns
+-	return columns
++    if rows.rs.columnNames != nil {
++        return rows.rs.columnNames
++    }
++
++    columns := make([]string, len(rows.rs.columns))
++    if rows.mc != nil && rows.mc.cfg.ColumnsWithAlias {
++        for i := range columns {
++            if tableName := rows.rs.columns[i].tableName; len(tableName) > 0 {
++                columns[i] = tableName + "." + rows.rs.columns[i].name
++            } else {
++                columns[i] = rows.rs.columns[i].name
++            }
++        }
++    } else {
++        for i := range columns {
++            columns[i] = rows.rs.columns[i].name
++        }
++    }
++
++    rows.rs.columnNames = columns
++    return columns
+ }
+ 
+ func (rows *mysqlRows) ColumnTypeDatabaseTypeName(i int) string {
+-	return rows.rs.columns[i].typeDatabaseName()
++    return rows.rs.columns[i].typeDatabaseName()
+ }
+ 
+ // func (rows *mysqlRows) ColumnTypeLength(i int) (length int64, ok bool) {
+-// 	return int64(rows.rs.columns[i].length), true
++//     return int64(rows.rs.columns[i].length), true
+ // }
+ 
+ func (rows *mysqlRows) ColumnTypeNullable(i int) (nullable, ok bool) {
+-	return rows.rs.columns[i].flags&flagNotNULL == 0, true
++    return rows.rs.columns[i].flags&flagNotNULL == 0, true
+ }
+ 
+ func (rows *mysqlRows) ColumnTypePrecisionScale(i int) (int64, int64, bool) {
+-	column := rows.rs.columns[i]
+-	decimals := int64(column.decimals)
+-
+-	switch column.fieldType {
+-	case fieldTypeDecimal, fieldTypeNewDecimal:
+-		if decimals > 0 {
+-			return int64(column.length) - 2, decimals, true
+-		}
+-		return int64(column.length) - 1, decimals, true
+-	case fieldTypeTimestamp, fieldTypeDateTime, fieldTypeTime:
+-		return decimals, decimals, true
+-	case fieldTypeFloat, fieldTypeDouble:
+-		if decimals == 0x1f {
+-			return math.MaxInt64, math.MaxInt64, true
+-		}
+-		return math.MaxInt64, decimals, true
+-	}
+-
+-	return 0, 0, false
++    column := rows.rs.columns[i]
++    decimals := int64(column.decimals)
++
++    switch column.fieldType {
++    case fieldTypeDecimal, fieldTypeNewDecimal:
++        if decimals > 0 {
++            return int64(column.length) - 2, decimals, true
++        }
++        return int64(column.length) - 1, decimals, true
++    case fieldTypeTimestamp, fieldTypeDateTime, fieldTypeTime:
++        return decimals, decimals, true
++    case fieldTypeFloat, fieldTypeDouble:
++        if decimals == 0x1f {
++            return math.MaxInt64, math.MaxInt64, true
++        }
++        return math.MaxInt64, decimals, true
++    }
++
++    return 0, 0, false
+ }
+ 
+ func (rows *mysqlRows) ColumnTypeScanType(i int) reflect.Type {
+-	return rows.rs.columns[i].scanType()
++    return rows.rs.columns[i].scanType()
+ }
+ 
+ func (rows *mysqlRows) Close() (err error) {
+-	if f := rows.finish; f != nil {
+-		f()
+-		rows.finish = nil
+-	}
+-
+-	mc := rows.mc
+-	if mc == nil {
+-		return nil
+-	}
+-	if err := mc.error(); err != nil {
+-		return err
+-	}
+-
+-	// Remove unread packets from stream
+-	if !rows.rs.done {
+-		err = mc.skipRows()
+-	}
+-	if err == nil {
+-		handleOk := mc.clearResult()
+-		if err = handleOk.discardResults(); err != nil {
+-			return err
+-		}
+-	}
+-
+-	rows.mc = nil
+-	return err
++    if f := rows.finish; f != nil {
++        f()
++        rows.finish = nil
++    }
++
++    mc := rows.mc
++    if mc == nil {
++        return nil
++    }
++    if err := mc.error(); err != nil {
++        return err
++    }
++
++    // Remove unread packets from stream
++    if !rows.rs.done {
++        err = mc.skipRows()
++    }
++    if err == nil {
++        handleOk := mc.clearResult()
++        if err = handleOk.discardResults(); err != nil {
++            return err
++        }
++    }
++
++    if !rows.traceStart.IsZero() && rows.traceCtx != nil {
++        var rowsAffected, lastInsertID int64
++        if len(mc.result.affectedRows) > 0 {
++            rowsAffected = mc.result.affectedRows[len(mc.result.affectedRows)-1]
++        }
++        if len(mc.result.insertIds) > 0 {
++            lastInsertID = mc.result.insertIds[len(mc.result.insertIds)-1]
++        }
++        mc.tracer().TraceQueryEnd(rows.traceCtx, QueryResult{
++            Duration:     time.Since(rows.traceStart),
++            Error:        err,
++            RowsAffected: rowsAffected,
++            LastInsertID: lastInsertID,
++        })
++    }
++
++    rows.mc = nil
++    return err
+ }
+ 
+ func (rows *mysqlRows) HasNextResultSet() (b bool) {
+-	if rows.mc == nil {
+-		return false
+-	}
+-	return rows.mc.status&statusMoreResultsExists != 0
++    if rows.mc == nil {
++        return false
++    }
++    return rows.mc.status&statusMoreResultsExists != 0
+ }
+ 
+ func (rows *mysqlRows) nextResultSet() (int, error) {
+-	if rows.mc == nil {
+-		return 0, io.EOF
+-	}
+-	if err := rows.mc.error(); err != nil {
+-		return 0, err
+-	}
+-
+-	// Remove unread packets from stream
+-	if !rows.rs.done {
+-		if err := rows.mc.skipRows(); err != nil {
+-			return 0, err
+-		}
+-		rows.rs.done = true
+-	}
+-
+-	if !rows.HasNextResultSet() {
+-		rows.mc = nil
+-		return 0, io.EOF
+-	}
+-	rows.rs = resultSet{}
+-	// rows.mc.affectedRows and rows.mc.insertIds accumulate on each call to
+-	// nextResultSet.
+-	resLen, _, err := rows.mc.resultUnchanged().readResultSetHeaderPacket()
+-	if err != nil {
+-		// Clean up about multi-results flag
+-		rows.rs.done = true
+-		rows.mc.status = rows.mc.status & (^statusMoreResultsExists)
+-	}
+-	return resLen, err
++    if rows.mc == nil {
++        return 0, io.EOF
++    }
++    if err := rows.mc.error(); err != nil {
++        return 0, err
++    }
++
++    // Remove unread packets from stream
++    if !rows.rs.done {
++        if err := rows.mc.skipRows(); err != nil {
++            return 0, err
++        }
++        rows.rs.done = true
++    }
++
++    if !rows.HasNextResultSet() {
++        rows.mc = nil
++        return 0, io.EOF
++    }
++    rows.rs = resultSet{}
++    // rows.mc.affectedRows and rows.mc.insertIds accumulate on each call to
++    // nextResultSet.
++    resLen, _, err := rows.mc.resultUnchanged().readResultSetHeaderPacket()
++    if err != nil {
++        // Clean up about multi-results flag
++        rows.rs.done = true
++        rows.mc.status = rows.mc.status & (^statusMoreResultsExists)
++    }
++    return resLen, err
+ }
+ 
+ func (rows *mysqlRows) nextNotEmptyResultSet() (int, error) {
+-	for {
+-		resLen, err := rows.nextResultSet()
+-		if err != nil {
+-			return 0, err
+-		}
++    for {
++        resLen, err := rows.nextResultSet()
++        if err != nil {
++            return 0, err
++        }
+ 
+-		if resLen > 0 {
+-			return resLen, nil
+-		}
++        if resLen > 0 {
++            return resLen, nil
++        }
+ 
+-		rows.rs.done = true
+-	}
++        rows.rs.done = true
++    }
+ }
+ 
+ func (rows *binaryRows) NextResultSet() error {
+-	resLen, err := rows.nextNotEmptyResultSet()
+-	if err != nil {
+-		return err
+-	}
++    resLen, err := rows.nextNotEmptyResultSet()
++    if err != nil {
++        return err
++    }
+ 
+-	rows.rs.columns, err = rows.mc.readColumns(resLen, nil)
+-	return err
++    rows.rs.columns, err = rows.mc.readColumns(resLen, nil)
++    return err
+ }
+ 
+ func (rows *binaryRows) Next(dest []driver.Value) error {
+-	if mc := rows.mc; mc != nil {
+-		if err := mc.error(); err != nil {
+-			return err
+-		}
++    if mc := rows.mc; mc != nil {
++        if err := mc.error(); err != nil {
++            return err
++        }
+ 
+-		// Fetch next row from stream
+-		return rows.readRow(dest)
+-	}
+-	return io.EOF
++        // Fetch next row from stream
++        return rows.readRow(dest)
++    }
++    return io.EOF
+ }
+ 
+ func (rows *textRows) NextResultSet() (err error) {
+-	resLen, err := rows.nextNotEmptyResultSet()
+-	if err != nil {
+-		return err
+-	}
++    resLen, err := rows.nextNotEmptyResultSet()
++    if err != nil {
++        return err
++    }
+ 
+-	rows.rs.columns, err = rows.mc.readColumns(resLen, nil)
+-	return err
++    rows.rs.columns, err = rows.mc.readColumns(resLen, nil)
++    return err
+ }
+ 
+ func (rows *textRows) Next(dest []driver.Value) error {
+-	if mc := rows.mc; mc != nil {
+-		if err := mc.error(); err != nil {
+-			return err
+-		}
+-
+-		// Fetch next row from stream
+-		return rows.readRow(dest)
+-	}
+-	return io.EOF
++    if mc := rows.mc; mc != nil {
++        if err := mc.error(); err != nil {
++            return err
++        }
++
++        // Fetch next row from stream
++        return rows.readRow(dest)
++    }
++    return io.EOF
+ }
+diff --git a/statement.go b/statement.go
+index 2db8960..ffd92da 100644
+--- a/statement.go
++++ b/statement.go
+@@ -9,144 +9,145 @@
+ package mysql
+ 
+ import (
+-	"database/sql/driver"
+-	"encoding/json"
+-	"fmt"
+-	"io"
+-	"reflect"
++    "database/sql/driver"
++    "encoding/json"
++    "fmt"
++    "io"
++    "reflect"
+ )
+ 
+ type mysqlStmt struct {
+-	mc         *mysqlConn
+-	id         uint32
+-	paramCount int
+-	columns    []mysqlField
++    mc         *mysqlConn
++    id         uint32
++    paramCount int
++    columns    []mysqlField
++    queryStr   string
+ }
+ 
+ func (stmt *mysqlStmt) Close() error {
+-	if stmt.mc == nil || stmt.mc.closed.Load() {
+-		// driver.Stmt.Close could be called more than once, thus this function
+-		// had to be idempotent. See also Issue #450 and golang/go#16019.
+-		// This bug has been fixed in Go 1.8.
+-		// https://github.com/golang/go/commit/90b8a0ca2d0b565c7c7199ffcf77b15ea6b6db3a
+-		// But we keep this function idempotent because it is safer.
+-		return nil
+-	}
+-
+-	err := stmt.mc.writeCommandPacketUint32(comStmtClose, stmt.id)
+-	stmt.mc = nil
+-	return err
++    if stmt.mc == nil || stmt.mc.closed.Load() {
++        // driver.Stmt.Close could be called more than once, thus this function
++        // had to be idempotent. See also Issue #450 and golang/go#16019.
++        // This bug has been fixed in Go 1.8.
++        // https://github.com/golang/go/commit/90b8a0ca2d0b565c7c7199ffcf77b15ea6b6db3a
++        // But we keep this function idempotent because it is safer.
++        return nil
++    }
++
++    err := stmt.mc.writeCommandPacketUint32(comStmtClose, stmt.id)
++    stmt.mc = nil
++    return err
+ }
+ 
+ func (stmt *mysqlStmt) NumInput() int {
+-	return stmt.paramCount
++    return stmt.paramCount
+ }
+ 
+ func (stmt *mysqlStmt) ColumnConverter(idx int) driver.ValueConverter {
+-	return converter{}
++    return converter{}
+ }
+ 
+ func (stmt *mysqlStmt) CheckNamedValue(nv *driver.NamedValue) (err error) {
+-	nv.Value, err = converter{}.ConvertValue(nv.Value)
+-	return
++    nv.Value, err = converter{}.ConvertValue(nv.Value)
++    return
+ }
+ 
+ func (stmt *mysqlStmt) Exec(args []driver.Value) (driver.Result, error) {
+-	if stmt.mc.closed.Load() {
+-		return nil, driver.ErrBadConn
+-	}
+-	// Send command
+-	err := stmt.writeExecutePacket(args)
+-	if err != nil {
+-		return nil, stmt.mc.markBadConn(err)
+-	}
+-
+-	mc := stmt.mc
+-	handleOk := stmt.mc.clearResult()
+-
+-	// Read Result
+-	resLen, metadataFollows, err := handleOk.readResultSetHeaderPacket()
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	if resLen > 0 {
+-		// Columns
+-		if metadataFollows && stmt.mc.extCapabilities&clientCacheMetadata != 0 {
+-			// we can not skip column metadata because next stmt.Query() may use it.
+-			if stmt.columns, err = mc.readColumns(resLen, stmt.columns); err != nil {
+-				return nil, err
+-			}
+-		} else {
+-			if err = mc.skipColumns(resLen); err != nil {
+-				return nil, err
+-			}
+-		}
+-
+-		// Rows
+-		if err = mc.skipRows(); err != nil {
+-			return nil, err
+-		}
+-	}
+-
+-	if err := handleOk.discardResults(); err != nil {
+-		return nil, err
+-	}
+-
+-	copied := mc.result
+-	return &copied, nil
++    if stmt.mc.closed.Load() {
++        return nil, driver.ErrBadConn
++    }
++    // Send command
++    err := stmt.writeExecutePacket(args)
++    if err != nil {
++        return nil, stmt.mc.markBadConn(err)
++    }
++
++    mc := stmt.mc
++    handleOk := stmt.mc.clearResult()
++
++    // Read Result
++    resLen, metadataFollows, err := handleOk.readResultSetHeaderPacket()
++    if err != nil {
++        return nil, err
++    }
++
++    if resLen > 0 {
++        // Columns
++        if metadataFollows && stmt.mc.extCapabilities&clientCacheMetadata != 0 {
++            // we can not skip column metadata because next stmt.Query() may use it.
++            if stmt.columns, err = mc.readColumns(resLen, stmt.columns); err != nil {
++                return nil, err
++            }
++        } else {
++            if err = mc.skipColumns(resLen); err != nil {
++                return nil, err
++            }
++        }
++
++        // Rows
++        if err = mc.skipRows(); err != nil {
++            return nil, err
++        }
++    }
++
++    if err := handleOk.discardResults(); err != nil {
++        return nil, err
++    }
++
++    copied := mc.result
++    return &copied, nil
+ }
+ 
+ func (stmt *mysqlStmt) Query(args []driver.Value) (driver.Rows, error) {
+-	return stmt.query(args)
++    return stmt.query(args)
+ }
+ 
+ func (stmt *mysqlStmt) query(args []driver.Value) (*binaryRows, error) {
+-	if stmt.mc.closed.Load() {
+-		return nil, driver.ErrBadConn
+-	}
+-	// Send command
+-	err := stmt.writeExecutePacket(args)
+-	if err != nil {
+-		return nil, stmt.mc.markBadConn(err)
+-	}
+-
+-	mc := stmt.mc
+-
+-	// Read Result
+-	handleOk := stmt.mc.clearResult()
+-	resLen, metadataFollows, err := handleOk.readResultSetHeaderPacket()
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	rows := new(binaryRows)
+-
+-	if resLen > 0 {
+-		rows.mc = mc
+-		if metadataFollows {
+-			if rows.rs.columns, err = mc.readColumns(resLen, stmt.columns); err != nil {
+-				return nil, err
+-			}
+-			stmt.columns = rows.rs.columns
+-		} else {
+-			if err = mc.skipEof(); err != nil {
+-				return nil, err
+-			}
+-			rows.rs.columns = stmt.columns
+-		}
+-	} else {
+-		rows.rs.done = true
+-
+-		switch err := rows.NextResultSet(); err {
+-		case nil, io.EOF:
+-			return rows, nil
+-		default:
+-			return nil, err
+-		}
+-	}
+-
+-	return rows, err
++    if stmt.mc.closed.Load() {
++        return nil, driver.ErrBadConn
++    }
++    // Send command
++    err := stmt.writeExecutePacket(args)
++    if err != nil {
++        return nil, stmt.mc.markBadConn(err)
++    }
++
++    mc := stmt.mc
++
++    // Read Result
++    handleOk := stmt.mc.clearResult()
++    resLen, metadataFollows, err := handleOk.readResultSetHeaderPacket()
++    if err != nil {
++        return nil, err
++    }
++
++    rows := new(binaryRows)
++
++    if resLen > 0 {
++        rows.mc = mc
++        if metadataFollows {
++            if rows.rs.columns, err = mc.readColumns(resLen, stmt.columns); err != nil {
++                return nil, err
++            }
++            stmt.columns = rows.rs.columns
++        } else {
++            if err = mc.skipEof(); err != nil {
++                return nil, err
++            }
++            rows.rs.columns = stmt.columns
++        }
++    } else {
++        rows.rs.done = true
++
++        switch err := rows.NextResultSet(); err {
++        case nil, io.EOF:
++            return rows, nil
++        default:
++            return nil, err
++        }
++    }
++
++    return rows, err
+ }
+ 
+ var jsonType = reflect.TypeOf(json.RawMessage{})
+@@ -159,56 +160,56 @@ type converter struct{}
+ // database/sql/driver defaultConverter.ConvertValue() except for that
+ // deliberate difference.
+ func (c converter) ConvertValue(v any) (driver.Value, error) {
+-	if driver.IsValue(v) {
+-		return v, nil
+-	}
+-
+-	if vr, ok := v.(driver.Valuer); ok {
+-		sv, err := callValuerValue(vr)
+-		if err != nil {
+-			return nil, err
+-		}
+-		if driver.IsValue(sv) {
+-			return sv, nil
+-		}
+-		// A value returned from the Valuer interface can be "a type handled by
+-		// a database driver's NamedValueChecker interface" so we should accept
+-		// uint64 here as well.
+-		if u, ok := sv.(uint64); ok {
+-			return u, nil
+-		}
+-		return nil, fmt.Errorf("non-Value type %T returned from Value", sv)
+-	}
+-	rv := reflect.ValueOf(v)
+-	switch rv.Kind() {
+-	case reflect.Ptr:
+-		// indirect pointers
+-		if rv.IsNil() {
+-			return nil, nil
+-		} else {
+-			return c.ConvertValue(rv.Elem().Interface())
+-		}
+-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+-		return rv.Int(), nil
+-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+-		return rv.Uint(), nil
+-	case reflect.Float32, reflect.Float64:
+-		return rv.Float(), nil
+-	case reflect.Bool:
+-		return rv.Bool(), nil
+-	case reflect.Slice:
+-		switch t := rv.Type(); {
+-		case t == jsonType:
+-			return v, nil
+-		case t.Elem().Kind() == reflect.Uint8:
+-			return rv.Bytes(), nil
+-		default:
+-			return nil, fmt.Errorf("unsupported type %T, a slice of %s", v, t.Elem().Kind())
+-		}
+-	case reflect.String:
+-		return rv.String(), nil
+-	}
+-	return nil, fmt.Errorf("unsupported type %T, a %s", v, rv.Kind())
++    if driver.IsValue(v) {
++        return v, nil
++    }
++
++    if vr, ok := v.(driver.Valuer); ok {
++        sv, err := callValuerValue(vr)
++        if err != nil {
++            return nil, err
++        }
++        if driver.IsValue(sv) {
++            return sv, nil
++        }
++        // A value returned from the Valuer interface can be "a type handled by
++        // a database driver's NamedValueChecker interface" so we should accept
++        // uint64 here as well.
++        if u, ok := sv.(uint64); ok {
++            return u, nil
++        }
++        return nil, fmt.Errorf("non-Value type %T returned from Value", sv)
++    }
++    rv := reflect.ValueOf(v)
++    switch rv.Kind() {
++    case reflect.Ptr:
++        // indirect pointers
++        if rv.IsNil() {
++            return nil, nil
++        } else {
++            return c.ConvertValue(rv.Elem().Interface())
++        }
++    case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
++        return rv.Int(), nil
++    case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
++        return rv.Uint(), nil
++    case reflect.Float32, reflect.Float64:
++        return rv.Float(), nil
++    case reflect.Bool:
++        return rv.Bool(), nil
++    case reflect.Slice:
++        switch t := rv.Type(); {
++        case t == jsonType:
++            return v, nil
++        case t.Elem().Kind() == reflect.Uint8:
++            return rv.Bytes(), nil
++        default:
++            return nil, fmt.Errorf("unsupported type %T, a slice of %s", v, t.Elem().Kind())
++        }
++    case reflect.String:
++        return rv.String(), nil
++    }
++    return nil, fmt.Errorf("unsupported type %T, a %s", v, rv.Kind())
+ }
+ 
+ var valuerReflectType = reflect.TypeOf((*driver.Valuer)(nil)).Elem()
+@@ -225,10 +226,10 @@ var valuerReflectType = reflect.TypeOf((*driver.Valuer)(nil)).Elem()
+ // This is an exact copy of the same-named unexported function from the
+ // database/sql package.
+ func callValuerValue(vr driver.Valuer) (v driver.Value, err error) {
+-	if rv := reflect.ValueOf(vr); rv.Kind() == reflect.Ptr &&
+-		rv.IsNil() &&
+-		rv.Type().Elem().Implements(valuerReflectType) {
+-		return nil, nil
+-	}
+-	return vr.Value()
++    if rv := reflect.ValueOf(vr); rv.Kind() == reflect.Ptr &&
++        rv.IsNil() &&
++        rv.Type().Elem().Implements(valuerReflectType) {
++        return nil, nil
++    }
++    return vr.Value()
+ }
+diff --git a/tracer.go b/tracer.go
+new file mode 100644
+index 0000000..e281333
+--- /dev/null
++++ b/tracer.go
+@@ -0,0 +1,89 @@
++// Go MySQL Driver - A MySQL-Driver for Go's database/sql package
++//
++// Copyright 2024 The Go-MySQL-Driver Authors. All rights reserved.
++//
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this file,
++// You can obtain one at http://mozilla.org/MPL/2.0/.
++
++package mysql
++
++import (
++	"context"
++	"time"
++)
++
++// QueryTracer is an interface for tracing query execution.
++// Implementations must be safe for concurrent use by multiple goroutines.
++type QueryTracer interface {
++	// TraceQueryStart is called before a query is executed.
++	// The returned context is passed to TraceQueryEnd.
++	TraceQueryStart(ctx context.Context, info QueryInfo) context.Context
++
++	// TraceQueryEnd is called after a query has completed (successfully or with an error).
++	TraceQueryEnd(ctx context.Context, result QueryResult)
++}
++
++// QueryInfo contains information about a query that is about to be executed.
++type QueryInfo struct {
++	Query        string
++	Args         []any
++	Database     string
++	IsPrepared   bool
++	ConnectionID uint64
++	StartTime    time.Time
++}
++
++// QueryResult contains the result of a query execution.
++type QueryResult struct {
++	Duration      time.Duration
++	Error         error
++	RowsAffected  int64
++	LastInsertID  int64
++}
++
++// NoopTracer is a QueryTracer that does nothing.
++type NoopTracer struct{}
++
++// TraceQueryStart implements QueryTracer.
++func (NoopTracer) TraceQueryStart(ctx context.Context, _ QueryInfo) context.Context {
++	return ctx
++}
++
++// TraceQueryEnd implements QueryTracer.
++func (NoopTracer) TraceQueryEnd(_ context.Context, _ QueryResult) {}
++
++// FuncTracer is a QueryTracer that calls the provided functions.
++// Both OnStart and OnEnd are optional and can be nil.
++type FuncTracer struct {
++	OnStart func(context.Context, QueryInfo) context.Context
++	OnEnd   func(context.Context, QueryResult)
++}
++
++// TraceQueryStart implements QueryTracer.
++func (f FuncTracer) TraceQueryStart(ctx context.Context, info QueryInfo) context.Context {
++	if f.OnStart != nil {
++		return f.OnStart(ctx, info)
++	}
++	return ctx
++}
++
++// TraceQueryEnd implements QueryTracer.
++func (f FuncTracer) TraceQueryEnd(ctx context.Context, result QueryResult) {
++	if f.OnEnd != nil {
++		f.OnEnd(ctx, result)
++	}
++}
++
++// TracerOption sets the query tracer for the connection.
++// If tracer is nil, NoopTracer is used.
++func TracerOption(tracer QueryTracer) Option {
++	return func(cfg *Config) error {
++		if tracer == nil {
++			cfg.tracer = NoopTracer{}
++		} else {
++			cfg.tracer = tracer
++		}
++		return nil
++	}
++}
